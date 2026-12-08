@@ -4,19 +4,20 @@ dimlark sits in the tray all day, so it should cost next to nothing while it wai
 
 ## Numbers
 
-Version 0.1.0, the release build that is in the zip: `dimlark.exe`, 522,240 bytes (0.5 MB).
+Version 0.1.1, the release build that is in the zip: `dimlark.exe`, 644,608 bytes (0.6 MB). MB on this page means
+1,000,000 bytes.
 
 Machine: Intel Core i7-10700F, Windows 11 (10.0.26300). Command: `dimlark.exe --demo --tray`, measured on 8 December
 2026.
 
 | | hidden in the tray | panel visible |
 | --- | --- | --- |
-| Private memory, run 1 | 3.3 MB | 3.3 MB |
-| Private memory, run 2 | 3.4 MB | 3.4 MB |
-| Working set, run 1 | 12.5 MB | 12.5 MB |
-| Working set, run 2 | 12.5 MB | 12.5 MB |
+| Private memory, run 1 | 3.5 MB | 3.5 MB |
+| Private memory, run 2 | 3.5 MB | 3.5 MB |
+| Working set, run 1 | 13.1 MB | 13.1 MB |
+| Working set, run 2 | 13.2 MB | 13.2 MB |
 | CPU, share of one core, run 1 | 0.00 % | 0.00 % |
-| CPU, share of one core, run 2 | 0.00 % | 0.03 % |
+| CPU, share of one core, run 2 | 0.00 % | 0.00 % |
 
 These are numbers for one machine, not a promise.
 
@@ -40,7 +41,7 @@ Start dimlark, wait a minute and run in PowerShell:
 
 ```powershell
 $p = Get-Process dimlark
-"{0:N1} MB private, {1:N1} MB working set" -f ($p.PrivateMemorySize64 / 1MB), ($p.WorkingSet64 / 1MB)
+"{0:N1} MB private, {1:N1} MB working set" -f ($p.PrivateMemorySize64 / 1e6), ($p.WorkingSet64 / 1e6)
 $a = $p.TotalProcessorTime; Start-Sleep 60; $p.Refresh()
 "{0:N2} % of one core" -f (($p.TotalProcessorTime - $a).TotalSeconds / 60 * 100)
 ```

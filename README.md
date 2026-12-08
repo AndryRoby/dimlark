@@ -15,7 +15,7 @@ A tiny native Windows tray app for the brightness of all your monitors over DDC/
 | Dimmer evenings and normal mornings | dims smoothly from a time you choose and brings the day brightness back in the morning, once you turn it on |
 | A night light | warms the colours from 6500 K down to 2700 K, by hand or every evening |
 | Control without opening anything | tray panel, mouse wheel over the tray icon and keyboard shortcuts |
-| A small native program | one exe of 0.5 MB written in Rust against the Win32 API, with no runtime, no browser engine and no third-party crates |
+| A small native program | one exe of 0.6 MB written in Rust against the Win32 API, with no runtime to install, no browser engine and no third-party crates |
 | No network | makes no network call at all, no telemetry, no update check |
 
 ## Features
@@ -99,18 +99,18 @@ Every key with examples: [docs/config.md](https://github.com/AndryRoby/dimlark/b
 
 ## Performance
 
-dimlark is meant to sit in the tray all day. Measured on version 0.1.0, the release build that is in the zip, with
+dimlark is meant to sit in the tray all day. Measured on version 0.1.1, the release build that is in the zip, with
 `--demo --tray` (simulated monitors, so the time of real DDC/CI calls is not in these numbers). Intel Core i7-10700F,
 Windows 11, two runs, each 60 seconds after 15 seconds of settling:
 
 | | hidden in the tray | panel visible |
 | --- | --- | --- |
-| Private memory | 3.3 to 3.4 MB | 3.3 to 3.4 MB |
-| Working set | 12.5 MB | 12.5 MB |
-| CPU, share of one core | 0.00 % | 0.00 to 0.03 % |
+| Private memory | 3.5 MB | 3.5 MB |
+| Working set | 13.1 to 13.2 MB | 13.1 to 13.2 MB |
+| CPU, share of one core | 0.00 % | 0.00 % |
 
 Both runs gave the same numbers within the range shown. Hiding the panel does not lower the memory. `dimlark.exe` is
-522,240 bytes (0.5 MB). These are numbers for one machine, not a promise.
+644,608 bytes (0.6 MB). MB here means 1,000,000 bytes. These are numbers for one machine, not a promise.
 [docs/performance.md](docs/performance.md) shows how they were measured and how to check them on your machine.
 
 ## How it compares
@@ -122,7 +122,7 @@ own README on that day. We did not measure other apps' memory.
 | --- | --- | --- | --- | --- |
 | [Twinkle Tray](https://github.com/xanderfrangos/twinkle-tray) | JavaScript and Electron | 9,511 | MIT | brightness sliders in the tray, brightness by time of day or when idle, hotkeys, DDC/CI and WMI |
 | [Monitorian](https://github.com/emoacht/Monitorian) | C# | 4,854 | MIT | built-in and external monitors (external ones need DDC/CI), needs .NET Framework 4.8; hot keys and command-line options are add-ons of the Microsoft Store version on a subscription basis |
-| dimlark | Rust and Win32 | new | MIT | one exe of 0.5 MB (the installer in the first row is 92.4 MB, see below), monitors named and mapped like your Windows display layout, a night light, no network code, no third-party crates |
+| dimlark | Rust and Win32 | new | MIT | one exe of 0.6 MB (the installer in the first row is 92.4 MB, see below), monitors named and mapped like your Windows display layout, a night light, no network code, no third-party crates |
 
 Release files on the same day: [Twinkle Tray v1.17.2](https://github.com/xanderfrangos/twinkle-tray/releases/tag/v1.17.2) is a 92.4 MB installer, Monitorian 4.16.16 a 0.57 MB installer zip
 that needs .NET Framework. These are download sizes, not memory.
