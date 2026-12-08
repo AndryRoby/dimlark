@@ -1,0 +1,26 @@
+[package]
+name = "dimlark"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny native Windows tray app for the brightness of all your monitors over DDC/CI, with a night light."
+authors = ["ARLing s. r. o."]
+license = "MIT"
+publish = false
+
+# No third-party crates: only the standard library and Win32 through hand-written FFI.
+[dependencies]
+
+[lib]
+name = "dimlark"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dimlark"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
