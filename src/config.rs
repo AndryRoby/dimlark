@@ -1,13 +1,15 @@
 // Settings (config.json in the data folder or the --config path) and the evening state (state.json next to it): own
 // small JSON; a corrupt file = default values and the old one is renamed to *.corrupt.json. Hotkeys as text "Ctrl+Alt+PgUp".
 use crate::json::{self, J};
-use crate::logic::{time_text, EveningSettings, EveningState, NightSettings, NightState, MAX, MIN};
+use crate::logic::{time_text, EveningSettings, EveningState, MAX, MIN};
 use std::path::{Path, PathBuf};
 
 pub const MOD_ALT: u32 = 0x1;
 pub const MOD_CONTROL: u32 = 0x2;
 pub const MOD_SHIFT: u32 = 0x4;
 pub const MOD_WIN: u32 = 0x8;
+/// RegisterHotKey: no repeated WM_HOTKEY while the keys are held (only for the on and off hotkeys).
+pub const MOD_NOREPEAT: u32 = 0x4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hotkey {
@@ -142,7 +144,6 @@ pub const LANGUAGES: [&str; 3] = ["auto", "en", "sk"];
 pub const EVENING_START_RANGE: (i32, i32) = (18 * 60, 23 * 60 + 30);
 pub const MORNING_RANGE: (i32, i32) = (5 * 60, 10 * 60);
 pub const FADE_RANGE: (i32, i32) = (5, 60);
-pub const TEMPERATURE_RANGE: (i32, i32) = (2700, 6500);
 /// Name of the data folder under %APPDATA% and of the config file in it.
 pub const APP_DIR: &str = "dimlark";
 pub const CONFIG_FILE: &str = "config.json";
@@ -168,12 +169,11 @@ pub struct Config {
     /// Items of `morning.levels` that could not be read (no percent, out of range, neither model nor position): kept
     /// as they are and written back after the known ones, so that saving from the window never drops them.
     pub kept_levels: Vec<J>,
-    pub night: NightSettings,
     pub start_with_windows: bool,
 }
 
 impl Default for Config {
-    /// Defaults for anyone: evening dimming, morning return and automatic night light are off until the user turns them on,
+    /// Defaults for anyone: evening dimming and morning return are off until the user turns them on,
     /// start with Windows is off.
     fn default() -> Self {
         Config {
@@ -183,7 +183,6 @@ impl Default for Config {
             evening: EveningSettings { enabled: false, ..EveningSettings::default() },
             morning_levels: Vec::new(),
             kept_levels: Vec::new(),
-            night: NightSettings { auto: false, ..NightSettings::default() },
             start_with_windows: false,
         }
     }
@@ -267,7 +266,6 @@ impl Config {
                 ]),
             ),
             ("morning", obj(vec![("time", J::Str(time_text(self.evening.morning_min))), ("levels", levels)])),
-            ("night_light", obj(vec![("auto", J::Bool(self.night.auto)), ("temperature", num(self.night.k as i64))])),
         ])
     }
 
@@ -374,25 +372,7 @@ impl Config {
                 c.morning_levels.push(level);
             }
         }
-        let n = j.get("night_light");
-        let mut check = |key: &str, v: &J, ok: bool| {
-            if !ok && *v != J::Null {
-                bad.push(key.to_string());
-            }
-        };
-        check("night_light", n, matches!(n, J::Obj(_)));
-        let v = n.get("auto");
-        check("night_light.auto", v, matches!(v, J::Bool(_)));
-        if let J::Bool(b) = v {
-            c.night.auto = *b;
-        }
-        let v = n.get("temperature");
-        let k = int_in(v, TEMPERATURE_RANGE);
-        check("night_light.temperature", v, k.is_some());
-        if let Some(k) = k {
-            // step 100 K; 6500 K (normal) is clamped to 6400 K, otherwise the switch would not react
-            c.night.k = crate::logic::clamp_night_k((k + 50) / 100 * 100);
-        }
+        // "night_light" (auto, temperature) of 0.1.x is ignored since 0.2.0: Windows Night light has its own schedule and strength
         if c.evening.from_min == c.evening.morning_min {
             // the same time would mean evening 24 hours a day (cannot happen with the ranges, kept as a guard)
             let p = EveningSettings::default();
@@ -543,7 +523,7 @@ fn opt_num(d: Option<i64>) -> J {
 
 pub fn state_to_json(s: &EveningState) -> String {
     let field = |v: &[(String, i32)]| J::Arr(v.iter().map(|(id, j)| obj(vec![("id", J::Str(id.clone())), ("brightness", num(*j as i64))])).collect());
-    let mut v = vec![
+    let v = vec![
         ("version", num(1)),
         ("day", opt_num(s.day)),
         ("before_evening", field(&s.before_evening)),
@@ -552,9 +532,6 @@ pub fn state_to_json(s: &EveningState) -> String {
         ("done_days", opt_num(s.done_days)),
         ("day_levels", field(&s.day_levels)),
     ];
-    if let Some(n) = s.night {
-        v.push(("night", obj(vec![("manual", n.manual.map(J::Bool).unwrap_or(J::Null)), ("until", opt_num(n.until))])));
-    }
     json::write(&obj(v))
 }
 
@@ -567,14 +544,7 @@ pub fn state_from_json(t: &str) -> Option<EveningState> {
     let field = |k: &str| -> Vec<(String, i32)> {
         j.get(k).arr().iter().filter_map(|x| Some((x.get("id").s()?.to_string(), (x.get("brightness").n()? as i32).clamp(MIN, MAX)))).collect()
     };
-    let nc = j.get("night");
-    let night = matches!(nc, J::Obj(_)).then(|| NightState {
-        manual: match nc.get("manual") {
-            J::Bool(b) => Some(*b),
-            _ => None,
-        },
-        until: nc.get("until").n().map(|v| v as i64),
-    });
+    // "night" of 0.1.x (manual night light) is ignored since 0.2.0
     Some(EveningState {
         day: day("day"),
         before_evening: field("before_evening"),
@@ -582,7 +552,6 @@ pub fn state_from_json(t: &str) -> Option<EveningState> {
         skip_tonight: day("skip_tonight"),
         done_days: day("done_days"),
         day_levels: field("day_levels"),
-        night,
     })
 }
 
@@ -612,8 +581,6 @@ pub fn initial_state(mut state: EveningState, settings: Loaded, state_loaded: Lo
             state.skip_tonight = Some(d);
         }
     }
-    // night light: a state without it (first run of this version) during the evening skips this evening
-    state.night = Some(crate::logic::initial_night(state.night, t, n));
     state
 }
 
@@ -647,6 +614,11 @@ pub fn config_path(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 // --- --check-config ---
+
+/// The file still has the "night_light" object of 0.1.x (read without error, ignored since 0.2.0).
+pub fn has_old_night_light(t: &str) -> bool {
+    json::parse(t.trim_start_matches('\u{feff}')).is_some_and(|j| *j.get("night_light") != J::Null)
+}
 
 /// Monitors for `--check-monitors`: a JSON array of `{"model", "x", "y", "width", "height", "primary"}`.
 pub fn monitors_from_json(t: &str) -> Option<Vec<(String, String)>> {
@@ -689,7 +661,9 @@ pub fn check_report(config: &Path, monitors: Option<&str>) -> (Vec<String>, bool
     let e = &c.evening;
     out.push(format!("evening: enabled={} start={} target={} fade_minutes={}", e.enabled, time_text(e.from_min), e.target, e.fade_min));
     out.push(format!("morning: time={} levels={}", time_text(e.morning_min), c.morning_levels.len()));
-    out.push(format!("night_light: auto={} temperature={}", c.night.auto, c.night.k));
+    if has_old_night_light(&text) {
+        out.push("night_light: ignored since 0.2.0 (dimlark switches Windows Night light, which has its own schedule and strength)".into());
+    }
     out.push(format!("bad items: {}", bad.len()));
     for b in &bad {
         out.push(format!("  bad: {b}"));
@@ -754,13 +728,13 @@ mod tests {
         assert_eq!(parse_time("7:5x"), None);
     }
 
-    /// Defaults for anyone: evening, morning return, automatic night light and start with Windows are off.
+    /// Defaults for anyone: evening, morning return and start with Windows are off.
     #[test]
     fn defaults_for_anyone() {
         let c = Config::default();
-        assert!(!c.evening.enabled && !c.night.auto && !c.start_with_windows);
+        assert!(!c.evening.enabled && !c.start_with_windows);
         assert!(c.morning_levels.is_empty());
-        assert_eq!((c.language.as_str(), c.step, c.evening.fade_min, c.night.k), ("auto", 5, 20, 4000));
+        assert_eq!((c.language.as_str(), c.step, c.evening.fade_min), ("auto", 5, 20));
         assert_eq!((time_text(c.evening.from_min), c.evening.target, time_text(c.evening.morning_min)), ("20:30".into(), 30, "7:00".into()));
         // an empty object gives the defaults without a bad item
         assert_eq!(Config::from_json_report("{}"), Some((Config::default(), Vec::new())));
@@ -771,6 +745,8 @@ mod tests {
         assert_eq!(j.get("version").n(), Some(1.0));
         assert_eq!(j.get("hotkeys").get("night_light").s(), Some("Ctrl+Alt+End"));
         assert_eq!(j.get("morning").get("levels").arr().len(), 0);
+        // since 0.2.0 the night light settings are not written (Windows Night light has its own)
+        assert_eq!(j.get("night_light"), &J::Null);
     }
 
     #[test]
@@ -783,7 +759,6 @@ mod tests {
         let mut n2 = Config { language: "sk".into(), step: 10, ..Config::default() };
         n2.evening = EveningSettings { enabled: true, from_min: 21 * 60, target: 40, morning_min: 6 * 60 + 30, fade_min: 35 };
         n2.start_with_windows = true;
-        n2.night = NightSettings { auto: true, k: 3400 };
         n2.hotkeys[HK_EVENING] = Hotkey::parse("Ctrl+Alt+End").unwrap();
         n2.hotkeys[HK_NIGHT] = Hotkey::NONE;
         n2.morning_levels = vec![
@@ -887,8 +862,7 @@ mod tests {
         let t = r#"{"language": "de", "wheel_step": 7, "start_with_windows": "yes",
             "hotkeys": {"evening": "Alt", "all_brighter": "Ctrl+F5"},
             "evening": {"enabled": true, "start": "17:30", "target": 150, "fade_minutes": 61},
-            "morning": {"time": "10:30", "levels": [{"model": "A", "percent": 101}, {"percent": 50}, {"position": "Left", "percent": 40}]},
-            "night_light": {"auto": "on", "temperature": 2600}}"#;
+            "morning": {"time": "10:30", "levels": [{"model": "A", "percent": 101}, {"percent": 50}, {"position": "Left", "percent": 40}]}}"#;
         let (c, bad) = Config::from_json_report(t).unwrap();
         let d = Config::default();
         assert_eq!((c.language.as_str(), c.step, c.start_with_windows), ("auto", 5, false));
@@ -897,7 +871,6 @@ mod tests {
         assert!(c.evening.enabled);
         assert_eq!((c.evening.from_min, c.evening.target, c.evening.fade_min, c.evening.morning_min), (d.evening.from_min, 30, 20, 420));
         assert_eq!(c.morning_levels, vec![MorningLevel { model: None, position: Some("left".into()), percent: 40 }]);
-        assert_eq!(c.night, d.night);
         for k in [
             "language",
             "wheel_step",
@@ -909,20 +882,16 @@ mod tests {
             "morning.time",
             "morning.levels[0]",
             "morning.levels[1]",
-            "night_light.auto",
-            "night_light.temperature",
         ] {
             assert!(bad.iter().any(|b| b == k), "{k} in {bad:?}");
         }
-        assert_eq!(bad.len(), 12);
-        // edges are allowed; 6500 K is clamped to 6400 K, temperatures round to 100 K
-        let (c, bad) = Config::from_json_report(
-            r#"{"wheel_step": 20, "evening": {"start": "23:30", "target": 0, "fade_minutes": 5}, "morning": {"time": "5:00"}, "night_light": {"temperature": 6500}}"#,
-        )
-        .unwrap();
+        assert_eq!(bad.len(), 10);
+        // edges are allowed
+        let (c, bad) =
+            Config::from_json_report(r#"{"wheel_step": 20, "evening": {"start": "23:30", "target": 0, "fade_minutes": 5}, "morning": {"time": "5:00"}}"#)
+                .unwrap();
         assert!(bad.is_empty(), "{bad:?}");
-        assert_eq!((c.step, c.evening.from_min, c.evening.target, c.evening.fade_min, c.evening.morning_min, c.night.k), (20, 1410, 0, 5, 300, 6400));
-        assert_eq!(Config::from_json(r#"{"night_light": {"temperature": 3449}}"#).unwrap().night.k, 3400);
+        assert_eq!((c.step, c.evening.from_min, c.evening.target, c.evening.fade_min, c.evening.morning_min), (20, 1410, 0, 5, 300));
     }
 
     #[test]
@@ -937,7 +906,6 @@ mod tests {
             skip_tonight: None,
             done_days: Some(20_793),
             day_levels: vec![(r"\\?\DISPLAY#ABC1234#5&1a2b3c&0&UID1#{e6f07b5f}".into(), 76), ("x".into(), 0)],
-            night: Some(NightState { manual: Some(true), until: None }),
         };
         save_state(&c, &s).unwrap();
         assert_eq!(load_state(&c), (s, Loaded::Ok));
@@ -954,7 +922,7 @@ mod tests {
     fn state_without_and_with_day_levels() {
         let old = "{\n  \"day\": 20794,\n  \"before_evening\": [\n    { \"id\": \"a\", \"brightness\": 100 }\n  ],\n  \"manual\": true\n}\n";
         let s = state_from_json(old).unwrap();
-        assert_eq!((s.day, s.manual, s.before_evening.len(), s.day_levels.len(), s.night), (Some(20_794), true, 1, 0, None));
+        assert_eq!((s.day, s.manual, s.before_evening.len(), s.day_levels.len()), (Some(20_794), true, 1, 0));
         let mut s2 = s.clone();
         s2.day_levels = vec![("a".into(), 57)];
         let t = state_to_json(&s2);
@@ -1009,34 +977,40 @@ mod tests {
         let ok = EveningState { skip_tonight: Some(20_794), ..Default::default() };
         let t2 = 20_795 * 86_400 + 15 * 60;
         let s2 = initial_state(ok.clone(), Loaded::Ok, Loaded::Ok, t2, &n);
-        assert_eq!(EveningState { night: None, ..s2.clone() }, ok);
+        assert_eq!(s2, ok);
         assert_eq!(plan(t2, &n, &s2), Step::Nothing);
-        // a state without night light at night: night light off until morning (first run of a new version at 0:15)
-        assert_eq!(s2.night, Some(NightState { manual: Some(false), until: Some(20_795 * 86_400 + 7 * 3600) }));
-        // a stored night light state stays
-        let s3 = initial_state(s2.clone(), Loaded::Ok, Loaded::Ok, t2 + 60, &n);
-        assert_eq!(s3, s2);
     }
 
-    /// Night light: settings, hotkey Ctrl+Alt+End and the state file.
+    /// Night light: hotkey Ctrl+Alt+End stays; the old "night_light" settings and the "night" state of 0.1.x load without
+    /// an error, are ignored, never written again, and `--check-config` says so.
     #[test]
-    fn night_light_settings_and_hotkey() {
+    fn night_light_hotkey_and_old_files() {
         assert_eq!(DEFAULT_HOTKEYS[HK_NIGHT].text(), "Ctrl+Alt+End");
         assert_eq!(DEFAULT_HOTKEYS[HK_NIGHT].parts(), vec!["Ctrl", "Alt", "End"]);
         assert_eq!(Hotkey::parse("ctrl+alt+end"), Some(DEFAULT_HOTKEYS[HK_NIGHT]));
         for (i, s) in DEFAULT_HOTKEYS.iter().enumerate() {
             assert!(i == HK_NIGHT || *s != DEFAULT_HOTKEYS[HK_NIGHT]);
         }
-        let z = Config::from_json("{\"night_light\": {\"temperature\": 900, \"auto\": \"yes\"}}").unwrap();
-        assert_eq!(z.night, Config::default().night);
-        let s = EveningState { night: Some(NightState { manual: Some(false), until: Some(1_796_000_000) }), ..Default::default() };
-        let j = state_to_json(&s);
-        let v = json::parse(&j).unwrap();
-        assert_eq!(v.get("night").get("manual"), &J::Bool(false));
-        assert_eq!(v.get("night").get("until").n(), Some(1_796_000_000.0));
-        assert_eq!(state_from_json(&j), Some(s));
-        let s = EveningState { night: Some(NightState::default()), ..Default::default() };
-        assert_eq!(state_from_json(&state_to_json(&s)), Some(s));
+        // config.json of 0.1.1 with the night light object (also a bad value): loads, no bad item, not written back
+        let old = r#"{"wheel_step": 10, "night_light": {"auto": true, "temperature": 3400}}"#;
+        let (c, bad) = Config::from_json_report(old).unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(c, Config { step: 10, ..Config::default() });
+        assert_eq!(Config::from_json_report(r#"{"night_light": {"temperature": 900, "auto": "yes"}}"#), Some((Config::default(), Vec::new())));
+        assert_eq!(json::parse(&c.to_json()).unwrap().get("night_light"), &J::Null);
+        assert!(has_old_night_light(old));
+        assert!(!has_old_night_light(&Config::default().to_json()));
+        let d = test_dir("old-night");
+        let f = d.join("config.json");
+        std::fs::write(&f, old).unwrap();
+        let (lines, ok) = check_report(&f, None);
+        assert!(ok, "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("night_light: ignored since 0.2.0")), "{lines:?}");
+        // state.json of 0.1.1 with "night": loads, the rest stays, "night" is not written back
+        let old_state = r#"{"day": 20794, "manual": true, "night": {"manual": false, "until": 1796000000}}"#;
+        let s = state_from_json(old_state).unwrap();
+        assert_eq!((s.day, s.manual), (Some(20_794), true));
+        assert_eq!(json::parse(&state_to_json(&s)).unwrap().get("night"), &J::Null);
     }
 
     /// The same evening and morning time does not give a permanent evening.

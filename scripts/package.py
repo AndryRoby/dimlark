@@ -8,7 +8,7 @@ Writes to --out:
   dimlark-<version>-windows-x64.zip   dimlark.exe, README.md, LICENSE, CHANGELOG.md, PRIVACY.md,
                                       docs/config.md, docs/limits.md, docs/performance.md, SHA256SUMS
   SHA256SUMS                          the checksum of the zip
-  RELEASE_NOTES.md                    a fixed introduction, then the section of CHANGELOG.md for this version
+  RELEASE_NOTES.md                    the section of CHANGELOG.md for this version, then a fixed install part
 
 The archive is deterministic: fixed entry order, fixed timestamps (SOURCE_DATE_EPOCH, else 2026-01-01 00:00),
 fixed compression level. A missing document stops the build; --draft packs only the documents that exist
@@ -25,9 +25,10 @@ import zipfile
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 EXES = ["dimlark.exe"]
-INTRO = (
+INSTALL = (
+    "### Install\n\n"
     "Unpack the zip and run dimlark.exe. The exe is not code signed. If SmartScreen stops it, click "
-    '"More info", then "Run anyway". Check the download with Get-FileHash against SHA256SUMS. '
+    '"More info", then "Run anyway". Check the download with Get-FileHash against SHA256SUMS.\n\n'
     "Not affiliated with Twinkle Tray, Monitorian, Microsoft or any monitor maker."
 )
 DOCS = ["README.md", "LICENSE", "CHANGELOG.md", "PRIVACY.md", "docs/config.md", "docs/limits.md", "docs/performance.md"]
@@ -58,7 +59,7 @@ def release_notes(root, ver):
     m = re.search(r"^##\s+\[?v?" + re.escape(ver) + r"\b.*?$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
     if not m or not m.group(1).strip():
         raise SystemExit(f"CHANGELOG.md has no section for version {ver}")
-    return INTRO + "\n\n" + m.group(1).strip() + "\n"
+    return m.group(1).strip() + "\n\n" + INSTALL + "\n"
 
 
 def date_time():
@@ -134,7 +135,7 @@ def self_test():
         top = read(os.path.join(out, "SHA256SUMS")).decode("utf-8").strip()
         assert top == f"{sha256(data)}  {os.path.basename(first)}", top
         notes = read(os.path.join(out, "RELEASE_NOTES.md")).decode("utf-8")
-        assert notes.startswith(INTRO), "release notes lack the introduction"
+        assert notes.startswith("### Added") and notes.endswith(INSTALL + "\n"), "release notes: what is new first, the install part last"
         assert "### Added" in notes and "Old." not in notes, "release notes are not the section of this version"
         # a missing document stops a normal build, a draft leaves it out
         os.remove(os.path.join(root, "PRIVACY.md"))

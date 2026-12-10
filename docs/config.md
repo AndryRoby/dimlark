@@ -34,8 +34,7 @@ this page is for those who prefer to edit the file or copy it to another PC.
       { "model": "Studio 27", "position": "main", "percent": 70 },
       { "model": "Office 24", "position": "left", "percent": 55 }
     ]
-  },
-  "night_light": { "auto": true, "temperature": 3400 }
+  }
 }
 ```
 
@@ -47,20 +46,18 @@ this page is for those who prefer to edit the file or copy it to another PC.
 | `language` | `"auto"` | `"auto"` (your Windows language), `"en"`, `"sk"` |
 | `start_with_windows` | `false` | `true` puts `dimlark.lnk` into your Startup folder, `false` removes it |
 | `wheel_step` | `5` | percent per step of the mouse wheel over the tray icon: `1`, `2`, `5`, `10` or `20` |
-| `hotkeys.all_brighter` | `"Ctrl+Alt+PgUp"` | all monitors 10 % brighter |
-| `hotkeys.all_darker` | `"Ctrl+Alt+PgDn"` | all monitors 10 % darker |
-| `hotkeys.one_brighter` | `"Ctrl+Alt+Shift+PgUp"` | the monitor under the mouse 10 % brighter |
-| `hotkeys.one_darker` | `"Ctrl+Alt+Shift+PgDn"` | the monitor under the mouse 10 % darker |
+| `hotkeys.all_brighter` | `"Ctrl+Alt+PgUp"` | all monitors 10% brighter |
+| `hotkeys.all_darker` | `"Ctrl+Alt+PgDn"` | all monitors 10% darker |
+| `hotkeys.one_brighter` | `"Ctrl+Alt+Shift+PgUp"` | the monitor under the mouse 10% brighter |
+| `hotkeys.one_darker` | `"Ctrl+Alt+Shift+PgDn"` | the monitor under the mouse 10% darker |
 | `hotkeys.evening` | `"Ctrl+Alt+Home"` | evening dimming on and off |
-| `hotkeys.night_light` | `"Ctrl+Alt+End"` | night light on and off |
+| `hotkeys.night_light` | `"Ctrl+Alt+End"` | Windows Night light on and off |
 | `evening.enabled` | `false` | evening dimming on or off |
 | `evening.start` | `"20:30"` | `"H:MM"` from `18:00` to `23:30` |
 | `evening.target` | `30` | brightness in percent at the end of the fade, `0` to `100` |
 | `evening.fade_minutes` | `20` | length of the fade, `5` to `60` |
 | `morning.time` | `"7:00"` | `"H:MM"` from `5:00` to `10:00`; the evening ends and the day brightness comes back |
 | `morning.levels` | `[]` | day brightness per monitor (see below); empty means the brightness from before the evening |
-| `night_light.auto` | `false` | `true` warms the colours every evening from `evening.start` and turns them back at `morning.time` |
-| `night_light.temperature` | `4000` | `2700` to `6500` K, the same value as the slider in the panel |
 
 ### Shortcuts
 
@@ -89,3 +86,6 @@ for you.
 - A file that is not valid JSON is renamed to `config.corrupt.json` and defaults are used. An older corrupt file is kept; the next one gets `config.corrupt.1.json`, `config.corrupt.2.json` and so on.
 - A file that exists but cannot be read (for example locked by another program) is never overwritten.
 - Keys dimlark does not know stay in the file when the settings window saves it.
+- Since 0.2.0 there is no `night_light` object. The Night light (on or off, strength, schedule) is kept by Windows, not
+  in this file. An old `night_light` key from 0.1.x is read without an error, ignored and not written back when the settings window saves, and
+  `--check-config` prints "night_light: ignored since 0.2.0".

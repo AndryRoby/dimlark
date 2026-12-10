@@ -341,6 +341,8 @@ pub const XBUTTON1: u16 = 0x0001;
 pub const MK_CONTROL: usize = 0x0008;
 
 pub const VK_BACK: usize = 0x08;
+pub const VK_TAB: usize = 0x09;
+pub const VK_SPACE: usize = 0x20;
 pub const VK_RETURN: usize = 0x0D;
 pub const VK_ESCAPE: usize = 0x1B;
 pub const VK_LEFT: usize = 0x25;
@@ -519,7 +521,14 @@ extern "system" {
     pub fn RegOpenKeyExW(k: HKEY, sub: *const u16, opt: u32, sam: u32, out: *mut HKEY) -> i32;
     pub fn RegQueryValueExW(k: HKEY, name: *const u16, res: *mut u32, typ: *mut u32, data: *mut u8, n: *mut u32) -> i32;
     pub fn RegCloseKey(k: HKEY) -> i32;
+    pub fn RegSetValueExW(k: HKEY, name: *const u16, res: u32, typ: u32, data: *const u8, n: u32) -> i32;
+    pub fn RegNotifyChangeKeyValue(k: HKEY, subtree: BOOL, filter: u32, event: HANDLE, asynchronous: BOOL) -> i32;
 }
+
+pub const KEY_SET_VALUE: u32 = 0x0002;
+pub const KEY_NOTIFY: u32 = 0x0010;
+pub const REG_BINARY: u32 = 3;
+pub const REG_NOTIFY_CHANGE_LAST_SET: u32 = 0x0000_0004;
 
 #[link(name = "dwmapi")]
 extern "system" {
@@ -789,6 +798,7 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     pub fn Shell_NotifyIconGetRect(id: *const NOTIFYICONIDENTIFIER, r: *mut RECT) -> i32;
+    pub fn ShellExecuteW(h: HWND, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
 }
 
 #[link(name = "shcore")]

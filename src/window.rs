@@ -4,7 +4,9 @@
 //
 // Re-entrancy: functions to which Windows sends a message synchronously (ShowWindow, SetForegroundWindow, SetWindowPos,
 // TrackPopupMenu, DestroyWindow) are called only after the App state is released (Effect), never while it is borrowed.
-use crate::config::{self, Config, Hotkey, Loaded, HK_ALL_DOWN, HK_ALL_UP, HK_EVENING, HK_NIGHT, HK_ONE_DOWN, HK_ONE_UP, HOTKEY_COUNT, WHEEL_STEPS};
+use crate::config::{
+    self, Config, Hotkey, Loaded, HK_ALL_DOWN, HK_ALL_UP, HK_EVENING, HK_NIGHT, HK_ONE_DOWN, HK_ONE_UP, HOTKEY_COUNT, MOD_NOREPEAT, WHEEL_STEPS,
+};
 use crate::demo;
 use crate::draw::{self, icon_font, mix, Bounds, Canvas, Font};
 use crate::ffi::*;
@@ -12,7 +14,7 @@ use crate::i18n::{self, Lang, T};
 use crate::logfile;
 use crate::logic::{self, *};
 use crate::monitors::{self, Layout, MonitorInfo, Worker, WM_DIM_ERROR, WM_DIM_READ, WM_DIM_WRITTEN};
-use crate::night_light::{self, ColorController};
+use crate::night_light::{self, NightError, NightLight, NightStatus};
 use crate::shortcut;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -26,6 +28,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_DIM_SHOW: u32 = WM_APP + 2;
 const WM_DIM_WHEEL: u32 = WM_APP + 3;
 const WM_DIM_HOOK_GONE: u32 = WM_APP + 4;
+/// A thread watching the Night light registry keys: wParam 0 = a key changed, otherwise the watch ended (night_light::watch).
+const WM_DIM_NIGHT: u32 = WM_APP + 13;
 
 const T_PLAN: usize = 1;
 const T_OSD: usize = 2;
@@ -38,14 +42,65 @@ const T_RETRY: usize = 6;
 /// One-shot during a drag: deferred redraw (at most 60 frames per second).
 const T_DRAW: usize = 7;
 const SNAPSHOT_MS: u64 = 16;
-/// One-shot during a temperature drag: deferred ramp write (at most about 30 per second, the last value wins).
+/// One-shot during a strength drag or rapid click: deferred registry write (the last value wins).
+/// While Night light is on, writes go at most every 200 ms for a live slider until the CloudStore stamp is 5 s ahead
+/// of the clock, then at most once per second so the stamp stays bounded near the clock.
 const T_NIGHT: usize = 8;
-const NIGHT_MS: u64 = 33;
+/// One-shot after the end of a strength drag: clears field 70 (live preview) without blocking the UI thread.
+const T_NIGHT_CLEAR: usize = 9;
+/// Every 16 ms while a switch knob slides (150 ms, only when Windows shows animations).
+const T_ANIM: usize = 10;
+const SWITCH_MS: u64 = 150;
+
+/// Switches that slide: the evening (panel and settings), the Night light (panel), Start with Windows (settings).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slide {
+    Evening,
+    Night,
+    Startup,
+}
+
+/// Knob position of a sliding switch, 0 = off, 1 = on: ease out (cubic) over SWITCH_MS towards `to_on`.
+fn switch_progress(elapsed_ms: u64, to_on: bool) -> f32 {
+    let t = (elapsed_ms as f32 / SWITCH_MS as f32).clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - t).powi(3);
+    if to_on {
+        e
+    } else {
+        1.0 - e
+    }
+}
+
+/// Windows "Show animations in Windows" (SPI_GETCLIENTAREAANIMATION); unknown counts as on.
+fn animations_on() -> bool {
+    let mut on: BOOL = 1;
+    let ok = unsafe { SystemParametersInfoW(0x1042, 0, &mut on as *mut BOOL as *mut std::ffi::c_void, 0) };
+    ok == 0 || on != 0
+}
+const NIGHT_DRAG_MS: u64 = 200;
+const NIGHT_SLOW_MS: u64 = 1000;
+const NIGHT_MAX_AHEAD_S: u64 = 5;
+/// Clearing the preview flag after a failure: tries in a row, one a second.
+const NIGHT_CLEAR_TRIES: u8 = 5;
+
+/// Wait time in ms before the next Night light settings write (0 = write now).
+fn night_write_wait_ms(elapsed_ms: u64, stamp_ahead_s: u64, night_on: bool) -> u32 {
+    let min_ms = if !night_on || stamp_ahead_s >= NIGHT_MAX_AHEAD_S { NIGHT_SLOW_MS } else { NIGHT_DRAG_MS };
+    min_ms.saturating_sub(elapsed_ms) as u32
+}
+
+/// Hotkey modifiers for RegisterHotKey: on/off hotkeys do not repeat while held; brightness hotkeys do.
+fn hotkey_mods(index: usize, mods: u32) -> u32 {
+    if index == HK_EVENING || index == HK_NIGHT {
+        mods | MOD_NOREPEAT
+    } else {
+        mods
+    }
+}
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WTS_SESSION_UNLOCK: usize = 0x8;
-const WTS_SESSION_LOGOFF: usize = 0x6;
 
-/// Unlock and sign-out messages (wtsapi32 loads only in normal mode, test modes do not need it).
+/// Unlock messages (wtsapi32 loads only in normal mode, test modes do not need it).
 fn session_notifications(h: HWND, enable: bool) {
     let f = if enable {
         night_light::function("wtsapi32.dll", c"WTSRegisterSessionNotification")
@@ -83,6 +138,10 @@ pub enum Scene {
     Settings,
     /// The on-screen indicator (brightness of all monitors).
     Osd,
+    /// The indicator after evening dimming was switched on (the longest text).
+    OsdEvening,
+    /// The indicator after a Night light change (strength, or off).
+    OsdNight,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,12 +152,12 @@ pub enum Mode {
         path: PathBuf,
         scene: Scene,
     },
-    /// Demo: made-up monitors, panel always open; no DDC/CI, colours, hotkeys, hook, mutex or files; tray icon only with --tray.
+    /// Demo: made-up monitors and Night light, panel always open; no DDC/CI, registry, hotkeys, hook, mutex or files; tray icon only with --tray.
     Demo,
 }
 
-/// Only the normal mode changes real monitor colours; the demo and snapshot modes get a ramp that does nothing.
-fn uses_real_gamma(mode: &Mode) -> bool {
+/// Only the normal mode reads and writes the real Windows Night light; the demo and snapshot modes get a registry in memory.
+fn uses_real_registry(mode: &Mode) -> bool {
     *mode == Mode::Normal
 }
 
@@ -115,7 +174,7 @@ pub struct Options {
     pub mode: Mode,
     pub dark: Option<bool>,
     pub scale: Option<f32>,
-    /// Demo modes: night light on (--night), monitor colours do not change.
+    /// Demo modes: the made-up Night light is on (--night); the real one is never touched.
     pub night: bool,
     /// `--config <file>`: settings from this file, state.json and log.txt in the same folder.
     pub config: Option<PathBuf>,
@@ -123,6 +182,8 @@ pub struct Options {
     pub lang: Option<Lang>,
     /// `--tray`: the demo also shows its tray icon (for measuring).
     pub tray: bool,
+    /// `--focus <n>` (snapshots): the n-th place of the keyboard order (from 0) has the focus with its ring shown.
+    pub focus: Option<usize>,
 }
 
 // --- Colours (translucent layers of the design blended into solid colours) ---
@@ -249,10 +310,13 @@ struct K<'a> {
     s: f32,
     f: Colors,
     ps: &'a Fonts,
+    /// Scroll offset in CSS units (settings only): content at y is drawn at y - oy.
+    oy: f32,
 }
 
 impl K<'_> {
     fn o(&self, x: f32, y: f32, w: f32, h: f32) -> Bounds {
+        let y = y - self.oy;
         let (x0, y0) = ((x * self.s).round() as i32, (y * self.s).round() as i32);
         let (x1, y1) = (((x + w) * self.s).round() as i32, ((y + h) * self.s).round() as i32);
         Bounds { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
@@ -267,7 +331,7 @@ impl K<'_> {
         self.p.shape_outline(self.o(x, y, w, h), r * self.s, self.s.max(1.0).round(), c);
     }
     fn circle(&self, cx: f32, cy: f32, r: f32, c: u32) {
-        let (x, y, rr) = (cx * self.s, cy * self.s, r * self.s);
+        let (x, y, rr) = (cx * self.s, (cy - self.oy) * self.s, r * self.s);
         self.p.shape(
             Bounds { x: (x - rr).floor() as i32, y: (y - rr).floor() as i32, w: (2.0 * rr).ceil() as i32 + 1, h: (2.0 * rr).ceil() as i32 + 1 },
             rr,
@@ -285,6 +349,10 @@ impl K<'_> {
     fn icon(&self, font_ref: &Font, c: u32, g: &str, x: f32, y: f32, w: f32, h: f32) {
         self.text(font_ref, c, g, x, y, w, h, DT_CENTER);
     }
+    /// Keyboard focus: a 2 DIP outline (shown only after a key, like Windows).
+    fn ring(&self, (x, y, w, h, r): (f32, f32, f32, f32, f32), c: u32) {
+        self.p.shape_outline(self.o(x, y, w, h), r * self.s, (2.0 * self.s).round().max(2.0), c);
+    }
 }
 
 // --- Panel layout (CSS units, width 360) ---
@@ -301,34 +369,121 @@ fn monitor_y(i: usize) -> f32 {
 fn evening_y(n: usize) -> f32 {
     monitor_y(n) + 12.0 + 1.0 + 12.0 + 4.0
 }
-/// Night light row (title 20, temperature slider 20) below the evening.
+/// Night light row (title 20, caption 16, strength slider 20) below the evening.
 fn night_y(n: usize) -> f32 {
     evening_y(n) + 36.0 + 12.0
 }
 fn footer_y(n: usize) -> f32 {
-    night_y(n) + 40.0 + 12.0
+    night_y(n) + 60.0 + 12.0
 }
 fn panel_height(n: usize) -> f32 {
     footer_y(n) + 49.0
 }
-/// Small temperature slider in the panel (2700 K left, 6500 K right) and the middle of its row.
-const TEMP_X0: f32 = 59.0;
-const TEMP_X1: f32 = 229.0;
-fn temp_cy(n: usize) -> f32 {
-    night_y(n) + 31.0
+/// Strength slider in the panel (0 % left, 100 % right, like the Windows slider) and the middle of its row.
+const STRENGTH_X0: f32 = 59.0;
+/// Right end aligned with the monitor sliders; the value stands right of it like theirs.
+const STRENGTH_X1: f32 = MON_X1;
+fn strength_cy(n: usize) -> f32 {
+    night_y(n) + 50.0
 }
-fn temp_band(n: usize) -> (f32, f32) {
-    (temp_cy(n) - 12.0, temp_cy(n) + 12.0)
+/// The caption with the strength and the slider: redrawn together while dragging.
+fn strength_band(n: usize) -> (f32, f32) {
+    (night_y(n) + 18.0, strength_cy(n) + 14.0)
 }
-/// Temperature from a position on the slider (in 100 K steps, at most 6400 K: 6500 K is normal and the switch would not react).
-fn temp_from_x(x: f32, x0: f32, x1: f32) -> i32 {
-    let p = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-    crate::logic::clamp_night_k(((night_light::K_MIN as f32 + p * (night_light::K_NORMAL - night_light::K_MIN) as f32) / 100.0).round() as i32 * 100)
+/// What the wheel over the panel changes: a monitor row that monitor, the strength band the Night light strength,
+/// the evening, Night light title and footer rows nothing, everything above the evening row all monitors.
+fn wheel_target(n: usize, x: f32, y: f32, night_error: bool) -> Option<Element> {
+    if x < 0.0 {
+        return None;
+    }
+    if let Some(i) = (0..n).find(|&i| (monitor_y(i)..monitor_y(i) + 52.0).contains(&y)) {
+        return Some(Element::Mon(i));
+    }
+    if y < evening_y(n) - 4.0 {
+        return Some(Element::Main);
+    }
+    let (b0, b1) = strength_band(n);
+    if !night_error && (b0..b1).contains(&y) {
+        return Some(Element::Strength);
+    }
+    None
 }
-/// Temperature as 0 to 100 % of the slider.
-fn temp_percent(k: i32) -> i32 {
-    ((night_light::clamp_k(k) - night_light::K_MIN) as f32 * 100.0 / (night_light::K_NORMAL - night_light::K_MIN) as f32).round() as i32
+/// Strength 0 to 100 % from a position on a slider.
+fn strength_from_x(x: f32, x0: f32, x1: f32) -> u8 {
+    (((x - x0) / (x1 - x0)).clamp(0.0, 1.0) * 100.0).round() as u8
 }
+/// Keyboard order of the panel: the main slider, each monitor with a slider, evening, Night light, its strength and the
+/// gear. A monitor without a value and the strength while Night light cannot be controlled are skipped.
+fn panel_focus_order(main_ok: bool, mon_ok: &[bool], night_error: bool) -> Vec<Element> {
+    let mut v = Vec::new();
+    if main_ok {
+        v.push(Element::Main);
+    }
+    v.extend(mon_ok.iter().enumerate().filter(|(_, ok)| **ok).map(|(i, _)| Element::Mon(i)));
+    v.extend([Element::Evening, Element::Night]);
+    if !night_error {
+        v.push(Element::Strength);
+    }
+    v.push(Element::Gear);
+    v
+}
+
+/// Tab (forward) or Shift+Tab (back) in `order`, wrapping around; from nothing the first or the last.
+fn next_focus<E: Copy + PartialEq>(order: &[E], cur: Option<E>, back: bool) -> Option<E> {
+    let n = order.len();
+    if n == 0 {
+        return None;
+    }
+    let i = match cur.and_then(|c| order.iter().position(|&x| x == c)) {
+        None if back => n - 1,
+        None => 0,
+        Some(i) if back => (i + n - 1) % n,
+        Some(i) => (i + 1) % n,
+    };
+    Some(order[i])
+}
+
+/// A key on a focused slider of 0 to 100: arrows `small`, Page Up and Down `big` (up is more, as in Windows 11),
+/// Home 0 and End 100. None = not a slider key.
+fn slider_key(vk: usize, cur: i32, small: i32, big: i32) -> Option<i32> {
+    let v = match vk {
+        VK_LEFT | VK_DOWN => cur - small,
+        VK_RIGHT | VK_UP => cur + small,
+        VK_PRIOR => cur + big,
+        VK_NEXT => cur - big,
+        VK_HOME => 0,
+        VK_END => 100,
+        _ => return None,
+    };
+    Some(v.clamp(0, 100))
+}
+
+/// Focus ring of a panel element: (x, y, w, h, radius), inside the band that is redrawn for that element.
+fn panel_ring(n: usize, e: Element) -> (f32, f32, f32, f32, f32) {
+    let slider = |x0: f32, x1: f32, cy: f32| (x0 - 14.0, cy - 13.0, x1 - x0 + 28.0, 26.0, 13.0);
+    match e {
+        Element::Main => slider(MAIN_X0, MAIN_X1, 61.0),
+        Element::Mon(i) => slider(MON_X0, MON_X1, monitor_y(i) + 26.0),
+        Element::Strength => slider(STRENGTH_X0, STRENGTH_X1, strength_cy(n)),
+        Element::Evening => (5.0, evening_y(n) - 4.0, PW - 10.0, 44.0, 4.0),
+        // the whole row with its strength slider (like the hover), so the line never crosses the thumb
+        Element::Night => (5.0, night_y(n) - 4.0, PW - 10.0, 68.0, 4.0),
+        Element::Gear => (315.0, footer_y(n) + 9.0, 36.0, 32.0, 4.0),
+    }
+}
+
+/// Settings rows: Tab and Shift+Tab go through all of them in order; the window scrolls so the focused row is whole.
+fn settings_scroll_to(oy: f32, row_y: f32, view_h: f32) -> f32 {
+    let v = if row_y - 8.0 < oy {
+        row_y - 8.0
+    } else if row_y + 52.0 + 8.0 > oy + view_h {
+        row_y + 52.0 + 8.0 - view_h
+    } else {
+        oy
+    };
+    settings_scroll_clamp(v, view_h)
+}
+
 /// Band of the main slider and the percentage in the heading (changes with every brightness change, because it is an average).
 const MAIN_BAND: (f32, f32) = (15.0, 83.0);
 /// Band of a monitor row.
@@ -341,10 +496,10 @@ enum Element {
     Main,
     Mon(usize),
     Evening,
-    /// Night light row (a click toggles).
+    /// Night light row (a click toggles Windows Night light; when it cannot be controlled, opens its Windows settings).
     Night,
-    /// Night light temperature slider.
-    Temperature,
+    /// Night light strength slider.
+    Strength,
     Gear,
 }
 
@@ -352,6 +507,54 @@ enum Element {
 
 const SETTINGS_W: f32 = 680.0;
 const SETTINGS_H: f32 = 946.0;
+
+/// Scroll offset of the settings kept within the content (0 when the whole height fits).
+fn settings_scroll_clamp(v: f32, view_h: f32) -> f32 {
+    v.clamp(0.0, (SETTINGS_H - view_h).max(0.0))
+}
+
+/// The scroll bar of the settings: (top in the window, height), None when everything fits.
+fn scroll_thumb(oy: f32, view_h: f32) -> Option<(f32, f32)> {
+    if view_h >= SETTINGS_H || view_h <= 0.0 {
+        return None;
+    }
+    let track = view_h - 8.0;
+    let h = (track * view_h / SETTINGS_H).max(24.0);
+    let max = SETTINGS_H - view_h;
+    Some((4.0 + (track - h) * (oy / max).clamp(0.0, 1.0), h))
+}
+
+/// Client height of the settings window in pixels: the whole settings, or less when the work area is lower
+/// (`frame` = the window height minus its client height, all in pixels).
+fn settings_client_px(s: f32, work_h: i32, frame: i32) -> i32 {
+    ((SETTINGS_H * s).round() as i32).min(work_h - frame).max((200.0 * s).round() as i32)
+}
+
+/// Settings window system keys (Alt combinations): taken only while a shortcut is being recorded, together with the
+/// WM_SYSCHAR and WM_SYSKEYUP of that press; otherwise Windows gets them (Alt+F4 closes, Alt+Space opens the window menu).
+fn settings_sys_key(msg: u32, recording: bool, taken_before: bool) -> bool {
+    if msg == WM_SYSKEYDOWN {
+        recording
+    } else {
+        taken_before
+    }
+}
+
+/// Width of the indicator in CSS units: the brightness bar 220, the text ones wider so the longest Slovak text fits
+/// (the Slovak "evening dimming on" is about 173 wide in Segoe UI Variable 14, the text box is 200).
+fn osd_width(kind: Osd) -> f32 {
+    match kind {
+        Osd::Evening(_) | Osd::Night(None) | Osd::NightFailed => 264.0,
+        // the strength has a bar like the brightness
+        Osd::All | Osd::One(_) | Osd::Night(Some(_)) => 220.0,
+    }
+}
+
+/// Left edge of the icon of a text indicator of width `w`: icon (20), gap (12) and the text centred together, never
+/// closer than 16 to the edge.
+fn osd_text_x(w: f32, text_w: f32) -> f32 {
+    ((w - 20.0 - 12.0 - text_w) / 2.0).max(16.0)
+}
 
 /// Settings tabs in order from the top.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -363,8 +566,9 @@ enum Tab {
     From,
     Morning,
     DayLevel,
-    NightAuto,
-    Temperature,
+    /// Windows Night light schedule (read only) and the button to its Windows settings.
+    NightSchedule,
+    NightStrength,
     Startup,
     Language,
 }
@@ -381,8 +585,8 @@ const TABS: [(Tab, f32); 14] = [
     (Tab::From, 506.0),
     (Tab::Morning, 560.0),
     (Tab::DayLevel, 614.0),
-    (Tab::NightAuto, 668.0),
-    (Tab::Temperature, 722.0),
+    (Tab::NightSchedule, 668.0),
+    (Tab::NightStrength, 722.0),
     (Tab::Startup, 818.0),
     (Tab::Language, 872.0),
 ];
@@ -421,8 +625,10 @@ enum Osd {
     All,
     One(usize),
     Evening(bool),
-    /// Night light: temperature, or off.
-    Night(Option<i32>),
+    /// Night light: strength, or off.
+    Night(Option<u8>),
+    /// Night light could not be switched or changed.
+    NightFailed,
 }
 
 enum Effect {
@@ -441,6 +647,8 @@ enum Effect {
     HideOsd,
     /// Window frame by theme (DwmSetWindowAttribute may send messages synchronously).
     Frame(HWND, bool, u32),
+    /// Windows Settings, Night light page (ShellExecuteW, outside the borrowed App).
+    OpenNightSettings,
 }
 
 struct Monitor {
@@ -553,6 +761,10 @@ struct App {
     hotkeys_ok: [bool; HOTKEY_COUNT],
     recording: Option<usize>,
     settings_hover: Option<usize>,
+    /// Scroll offset of the settings in CSS units (a window lower than the settings).
+    settings_scroll: f32,
+    /// The last Alt key press went to the shortcut being recorded (its WM_SYSCHAR and WM_SYSKEYUP too).
+    sys_taken: bool,
     drag_to: bool,
     startup_error: Option<String>,
     /// The last failed write of config.json or state.json, shown in the settings window until a write succeeds.
@@ -579,15 +791,35 @@ struct App {
     /// Dragging: when the band was last invalidated and the band deferred to the T_DRAW timer.
     drawn_ms: u64,
     pending_band: Option<(f32, f32)>,
-    /// Night light: colour ramp of the monitors (normal mode WinGamma, test modes NoGamma).
-    night_light: ColorController,
-    /// Temperature waiting to be written (drag, at most once per 33 ms) and the time of the last write.
-    night_pending: Option<i32>,
+    /// Windows Night light (normal mode the registry, test modes a registry in memory).
+    night: NightLight,
+    /// What the registry said last (read on start, on open, after every change of the keys and every write).
+    night_status: Result<NightStatus, NightError>,
+    /// The last switch or strength change failed (shown until the next one succeeds or the panel opens again).
+    night_failed: bool,
+    /// Strength under the dragged slider (shown before it is written).
+    night_shown: Option<u8>,
+    /// Strength waiting to be written (coalesced by T_NIGHT) and the time of the last write.
+    night_pending: Option<u8>,
     night_write_ms: u64,
-    /// Last ramp check (about every 30 s while night light is on).
-    check_ms: u64,
-    /// Dragging the temperature slider in the settings.
-    temp_dragging: bool,
+    /// Field 70 (live preview) is currently on in the registry and T_NIGHT_CLEAR will turn it off after the drag.
+    night_preview_active: bool,
+    /// Failed preview clears in a row (retry_preview_clear).
+    night_clear_tries: u8,
+    /// A finished drag deferred its final write to T_NIGHT; log it and show the OSD once it writes.
+    night_finish_pending: bool,
+    night_osd_on_write: bool,
+    /// Dragging the strength slider in the settings.
+    strength_dragging: bool,
+    /// Keyboard focus in the panel and whether its ring shows (only after a key, never after a click).
+    focus: Option<Element>,
+    focus_ring: bool,
+    /// Keyboard focus in the settings (index into TABS), its ring, and the monitor field of the morning row.
+    settings_focus: Option<usize>,
+    settings_ring: bool,
+    settings_day: usize,
+    /// A switch knob sliding: which, since when (ms) and towards on or off.
+    slide: Option<(Slide, u64, bool)>,
 }
 
 thread_local! {
@@ -630,7 +862,7 @@ impl App {
             })
             .collect();
         // the index of the dragged monitor may point to another monitor after the change
-        let dragged_temperature = self.dragging == Some(Element::Temperature);
+        let dragged_strength = self.dragging == Some(Element::Strength);
         self.dragging = None;
         self.generation = self.generation.wrapping_add(1) & 0xFFFF;
         let infos = if self.is_normal() { monitors::detect() } else { demo::monitors(demo::get()) };
@@ -650,18 +882,9 @@ impl App {
         self.apply_morning_levels();
         self.read_all();
         self.rebuild_all_slider();
-        // night light: new list of monitors; after a monitor change or wake-up Windows often resets the ramp
-        let dev: Vec<(String, String)> = self.monitors.iter().map(|m| (m.info.device.clone(), m.name.clone())).collect();
-        self.night_light.set_monitors(&dev);
-        // always the plan target (normal in the morning after wake-up, not the night night_light.k; not the pending value), the same value again too
-        let k = temperature_to_write(self.night_target().k, false).unwrap_or(night_light::K_NORMAL);
-        if !self.night_light.locked && (k < night_light::K_NORMAL || self.night_light.k < night_light::K_NORMAL) {
-            logfile::write(&format!("night light: monitors loaded again, ramp {k} K again"));
-            self.apply_temperature(k, true);
-        }
-        if dragged_temperature {
-            // temperature drag interrupted: save settings and state as on release
-            self.end_temperature_drag();
+        if dragged_strength {
+            // strength drag interrupted: the last value is written as on release
+            self.end_strength_drag(false);
         }
         self.redraw_panel();
     }
@@ -930,8 +1153,6 @@ impl App {
 
     /// Evening plan: called by a timer (30 s, 1 s during a fade), after start, wake-up and a settings change.
     fn tick(&mut self) {
-        // night light in test modes too (they have NoGamma: monitor colours do not change)
-        let night_fast = self.night_tick();
         if !self.evening_allowed() {
             return;
         }
@@ -1025,7 +1246,7 @@ impl App {
                 }
             }
         }
-        let ms = if fast || night_fast { 1000 } else { 30_000 };
+        let ms = if fast { 1000 } else { 30_000 };
         if ms != self.interval {
             unsafe { SetTimer(self.main_part, T_PLAN, ms, null()) };
             self.interval = ms;
@@ -1038,6 +1259,7 @@ impl App {
 
     fn toggle_evening(&mut self) {
         self.settings.evening.enabled = !self.settings.evening.enabled;
+        self.start_slide(Slide::Evening, self.settings.evening.enabled);
         if self.settings.evening.enabled {
             self.state.done_days = None;
             self.state.skip_tonight = None;
@@ -1058,13 +1280,11 @@ impl App {
         self.evening_label_text(false)
     }
 
-    /// When and to what the morning returns (day levels from the settings); `short` for a narrow font (without "from").
+    /// When the evening starts and when the morning returns; `short` for a narrow font (without "from"). The morning
+    /// levels per monitor are in the settings ("Morning brightness"): a row of numbers without names says little here.
     fn evening_label_text(&self, short: bool) -> String {
         let v = &self.settings.evening;
-        // a monitor without DDC/CI never returns in the morning: it is left out of the text
-        let values: Vec<Option<i32>> =
-            self.monitors.iter().filter(|m| !(m.error.is_some() && m.brightness.is_none())).map(|m| morning_target(&self.state, &m.info.id)).collect();
-        let mut morning = i18n::morning_text(self.lang, v.morning_min, &values);
+        let mut morning = i18n::morning_text(self.lang, v.morning_min, &[]);
         if short {
             morning = i18n::morning_short(self.lang, &morning);
         }
@@ -1074,183 +1294,330 @@ impl App {
         self.tf(if short { T::EveningPlanShort } else { T::EveningPlan }, &[&time_text(v.from_min), &self.pct(v.target), &morning])
     }
 
-    // --- night light (night_light.rs) ---
+    // --- night light (Windows Night light, night_light.rs) ---
 
-    fn night_state(&self) -> NightState {
-        self.state.night.unwrap_or_default()
-    }
-
-    /// What night light should do right now by the plan (manual state, automatic in the evening).
-    fn night_target(&self) -> NightTarget {
-        night_plan(local_time_s(), &self.settings.evening, &self.settings.night, &self.night_state())
+    /// Reads Windows Night light again (start, open of the panel or settings, a change of its registry keys, unlock) and
+    /// redraws what changed. `clear_failure`: a new look (open), a failed change is not shown any more.
+    fn refresh_night(&mut self, clear_failure: bool) {
+        let s = self.night.status();
+        if let Err(e) = &s {
+            if self.night_status.as_ref().err() != Some(e) {
+                logfile::write(&e.text());
+            }
+        }
+        let failed = self.night_failed && !clear_failure;
+        if s != self.night_status || failed != self.night_failed {
+            self.night_status = s;
+            self.night_failed = failed;
+            self.redraw_panel();
+            self.redraw_settings();
+        }
     }
 
     fn night_on(&self) -> bool {
-        self.night_target().k < K_NORMAL as f32
+        self.night_status.as_ref().is_ok_and(|s| s.on)
     }
 
-    /// Writes the temperature to the monitors. During a drag at most once per 33 ms (about 30 per second): earlier values are
-    /// coalesced, the last one wins and the T_NIGHT timer writes it. `immediate` = write now, even the same value (after a monitor
-    /// change, wake-up, end of drag).
-    fn apply_temperature(&mut self, k: i32, immediate: bool) {
-        if !immediate && k == self.night_light.k && self.night_pending.is_none() {
-            return;
-        }
-        let t = now_ms();
-        let o = t.saturating_sub(self.night_write_ms);
-        if !immediate && o < NIGHT_MS {
-            if self.night_pending.is_none() {
-                unsafe { SetTimer(self.main_part, T_NIGHT, (NIGHT_MS - o) as u32, null()) };
+    /// Windows Night light cannot be read or the last change failed: the row offers its Windows settings instead.
+    fn night_error(&self) -> bool {
+        self.night_failed || self.night_status.is_err()
+    }
+
+    /// Strength shown: the dragged value, a pending deferred write, otherwise the one in the registry.
+    fn night_strength(&self) -> Option<u8> {
+        self.night_shown.or(self.night_pending).or_else(|| self.night_status.as_ref().ok().map(|s| s.strength))
+    }
+
+    /// Result of a switch or strength change: kept, an error goes to the log (and the caller shows it on the OSD).
+    fn night_done(&mut self, r: Result<NightStatus, NightError>, what: &str) -> bool {
+        let ok = r.is_ok();
+        match r {
+            Ok(s) => {
+                logfile::write(&format!("Windows Night light {what}: {}, strength {} % ({} K)", if s.on { "on" } else { "off" }, s.strength, s.kelvin));
+                self.night_status = Ok(s);
             }
-            self.night_pending = Some(k);
-            return;
+            Err(e) => {
+                logfile::write(&format!("Windows Night light {what} failed: {}", e.text()));
+                // what the registry says now (the value may be fine, the change was not)
+                self.night_status = self.night.status();
+            }
         }
-        if self.night_pending.take().is_some() {
-            unsafe { KillTimer(self.main_part, T_NIGHT) };
-        }
-        self.night_write_ms = t;
-        let limited = (self.night_light.limited_to(), self.night_light.refused());
-        for r in self.night_light.set(k) {
-            logfile::write(&r);
-        }
-        if (self.night_light.limited_to(), self.night_light.refused()) != limited {
-            self.redraw_panel();
-        }
+        self.night_failed = !ok;
+        self.redraw_panel();
+        self.redraw_settings();
+        ok
     }
 
-    /// Night light plan (plan timer, start, wake-up, settings change). Returns whether a fade runs (1 s timer).
-    fn night_tick(&mut self) -> bool {
-        if self.night_light.locked {
-            return false; // after WM_ENDSESSION or sign-out the colours are locked to normal
+    /// Switch in the panel or a hotkey: the opposite of what the registry says right now. The OSD shows the result.
+    fn toggle_night(&mut self, source: &str) {
+        // a strength still waiting for its write is stored first (no preview pulse: the switch applies it), never dropped:
+        // when that fails, nothing is switched, the value stays waiting (T_NIGHT tries it again) and the OSD says so
+        if let Some(v) = self.night_pending {
+            unsafe { KillTimer(self.main_part, T_NIGHT) };
+            self.night_write_ms = now_ms();
+            if let Err(e) = self.night.store_strength(v) {
+                logfile::write(&format!("Windows Night light strength {v} % before the switch failed, not switched: {}", e.text()));
+                unsafe { SetTimer(self.main_part, T_NIGHT, NIGHT_SLOW_MS as u32, null()) };
+                self.night_status = self.night.status();
+                self.night_failed = true;
+                self.osd_kind = Osd::NightFailed;
+                self.redraw_panel();
+                self.redraw_settings();
+                return;
+            }
+            self.night_pending = None;
         }
-        let c = self.night_target();
-        // during a drag while on, the drag writes; turning off (hotkey) applies at once
-        let Some(k) = temperature_to_write(c.k, self.dragging == Some(Element::Temperature) || self.temp_dragging) else {
-            return false;
+        self.night_finish_pending = false;
+        self.night_osd_on_write = false;
+        if self.night_preview_active {
+            unsafe { KillTimer(self.main_part, T_NIGHT_CLEAR) };
+        }
+        let r = self.night.toggle();
+        if let Ok(s) = &r {
+            self.start_slide(Slide::Night, s.on);
+        }
+        // set_on clears field 70 first; after a failure ask the registry (unknown counts as set, the exit clears it)
+        self.night_preview_active = if r.is_ok() { false } else { self.night.preview_set().unwrap_or(true) };
+        if r.is_ok() {
+            self.night_clear_tries = 0;
+        } else {
+            self.retry_preview_clear();
+        }
+        self.osd_kind = match &r {
+            Ok(s) => Osd::Night(s.on.then_some(s.strength)),
+            Err(_) => Osd::NightFailed,
         };
-        let before = self.night_light.k;
-        if k != before {
-            self.apply_temperature(k, true);
-            if (before >= K_NORMAL) != (k >= K_NORMAL) {
-                let manual = self.night_state().manual.is_some_and(|_| self.night_state().until.is_none_or(|d| local_time_s() < d));
-                let reason = if manual {
-                    "manual"
-                } else if k < K_NORMAL {
-                    "automatic in the evening"
-                } else {
-                    "automatic in the morning"
-                };
-                logfile::write(&if k < K_NORMAL {
-                    format!("night light on ({reason}), target {} K", self.settings.night.k)
-                } else {
-                    format!("night light off ({reason}), colours back to normal")
-                });
+        self.night_done(r, source);
+    }
+
+    /// Writes `v` right now (with field 70 live preview while Night light is on) and optionally finishes the drag.
+    fn write_strength_now(&mut self, v: u8, finish: bool) {
+        unsafe {
+            KillTimer(self.main_part, T_NIGHT);
+            KillTimer(self.main_part, T_NIGHT_CLEAR);
+        }
+        self.night_write_ms = now_ms();
+        let unchanged = self.night_status.as_ref().is_ok_and(|s| s.strength == v) && !self.night_failed;
+        if unchanged && !(finish && self.night_preview_active) {
+            if finish {
+                self.finish_strength_osd();
+            }
+            return;
+        }
+        if unchanged && finish && self.night_preview_active {
+            unsafe { SetTimer(self.main_part, T_NIGHT_CLEAR, night_light::PREVIEW_PULSE_MS as u32, null()) };
+            self.finish_strength_osd();
+            return;
+        }
+        match self.night.set_strength_preview(v) {
+            Ok((s, preview_on)) => {
+                self.night_status = Ok(s);
+                self.night_failed = false;
+                self.night_preview_active = preview_on;
+                self.night_clear_tries = 0;
+                if finish {
+                    if preview_on {
+                        unsafe { SetTimer(self.main_part, T_NIGHT_CLEAR, night_light::PREVIEW_PULSE_MS as u32, null()) };
+                    }
+                    self.finish_strength_osd();
+                }
+            }
+            Err(e) => {
+                logfile::write(&format!("Windows Night light strength {v} % failed: {}", e.text()));
+                self.night_status = self.night.status();
+                self.night_failed = true;
+                // the write may have gone through before the failure (read back, status): ask the registry, so the
+                // timer or the exit still clears a flag that is there (unknown counts as there)
+                self.night_preview_active = self.night.preview_set().unwrap_or(true);
+                if finish && self.night_preview_active {
+                    unsafe { SetTimer(self.main_part, T_NIGHT_CLEAR, night_light::PREVIEW_PULSE_MS as u32, null()) };
+                }
+                self.osd_kind = Osd::NightFailed;
                 self.redraw_panel();
                 self.redraw_settings();
             }
-        } else if k < K_NORMAL && !c.fade && self.is_normal() && now_ms().saturating_sub(self.check_ms) >= 25_000 {
-            // Windows often resets the ramp after wake-up, unlock or a mode change: compare and set again
-            self.check_ms = now_ms();
-            for r in self.night_light.check() {
-                logfile::write(&r);
-            }
         }
-        c.fade
     }
 
-    /// Switch in the panel or a hotkey: manual on or off (until the next boundary of the automatic mode).
-    fn toggle_night(&mut self) {
-        let t = local_time_s();
-        let on = !self.night_on();
-        let mut s = self.night_state();
-        manual_night(t, &self.settings.evening, &self.settings.night, &mut s, on);
-        self.state.night = Some(s);
-        self.save_state();
-        self.night_tick();
-        self.redraw_panel();
-        self.redraw_settings();
-    }
-
-    /// The "night light automatic in the evening" switch in the settings: the manual state is cleared, automatic applies.
-    fn toggle_night_auto(&mut self) {
-        self.settings.night.auto = !self.settings.night.auto;
-        self.state.night = Some(NightState::default());
-        logfile::write(&format!("night light automatic in the evening: {}", if self.settings.night.auto { "on" } else { "off" }));
-        self.save_config();
-        self.save_state();
-        self.night_tick();
-        self.redraw_panel();
-        self.redraw_settings();
-    }
-
-    /// Temperature change with a slider (panel or settings). In the panel a drag turns night light on (manually).
-    fn change_temperature(&mut self, k: i32, enable: bool) {
-        if k == self.settings.night.k && (!enable || self.night_on()) {
+    /// A switch changed: its knob slides for 150 ms in a visible panel or settings window (not with animations off in
+    /// Windows, not in snapshots).
+    fn start_slide(&mut self, which: Slide, to_on: bool) {
+        let visible = self.panel_shown || self.settings_window != 0;
+        if !visible || matches!(self.mode, Mode::Snapshot { .. }) || !animations_on() {
             return;
         }
-        self.settings.night.k = k;
-        if enable && !self.night_on() {
-            let mut s = self.night_state();
-            manual_night(local_time_s(), &self.settings.evening, &self.settings.night, &mut s, true);
-            self.state.night = Some(s);
-            logfile::write("night light on (manual, temperature slider)");
-            self.redraw_panel();
-        }
-        if self.night_on() {
-            let c = night_light::round_k(self.night_target().k);
-            self.apply_temperature(c, false);
+        self.slide = Some((which, now_ms(), to_on));
+        unsafe { SetTimer(self.main_part, T_ANIM, 16, null()) };
+    }
+
+    /// Knob position of a switch now: sliding, or simply on (1) or off (0).
+    fn switch_pos(&self, which: Slide, on: bool) -> f32 {
+        match self.slide {
+            Some((w, t0, to_on)) if w == which && to_on == on => switch_progress(now_ms().saturating_sub(t0), to_on),
+            _ => f32::from(u8::from(on)),
         }
     }
 
-    /// End of a temperature drag: the last value right away, save and write to the log.
-    fn end_temperature_drag(&mut self) {
-        // the plan target (turned off by a hotkey during the drag = normal), not the raw pending value
-        let k = temperature_to_write(self.night_target().k, false).unwrap_or(night_light::K_NORMAL);
-        if self.night_pending.is_some() || k != self.night_light.k {
-            self.apply_temperature(k, true);
+    /// T_ANIM: the next frame of a sliding knob; the last one ends the timer.
+    fn on_slide_timer(&mut self) {
+        let done = self.slide.is_none_or(|(_, t0, _)| now_ms().saturating_sub(t0) >= SWITCH_MS);
+        if done {
+            self.slide = None;
+            unsafe { KillTimer(self.main_part, T_ANIM) };
         }
-        logfile::write(&format!("night light: temperature {} K", self.settings.night.k));
-        self.save_config();
-        self.save_state();
         self.redraw_panel();
         self.redraw_settings();
     }
 
-    /// Second text of the night light row (and whether it is an error): Windows limit, Magnifier, until or since when.
-    fn night_label(&self) -> (String, bool) {
-        // a monitor whose ramp cannot be read gets no night light (its original could not be put back)
-        let refused = self.night_light.refused();
-        if !refused.is_empty() {
-            return (self.tf(T::NightRefused, &[&refused.join(", ")]), true);
-        }
-        if let Some(h) = self.night_light.limited_to() {
-            return (self.tf(T::NightWindowsLimit, &[&h.to_string()]), true);
-        }
-        if let Some(l) = self.night_light.magnifier {
-            // ramp down to the Windows limit, the rest via the Magnifier (which also shows on screenshots)
-            return (if l < K_NORMAL { self.tf(T::NightBelowMagnifier, &[&l.to_string()]) } else { self.t(T::NightMagnifier).into() }, false);
-        }
-        let v = &self.settings.evening;
-        let t = match (self.night_on(), self.settings.night.auto) {
-            (true, true) => self.tf(T::NightUntil, &[&time_text(v.morning_min)]),
-            (false, true) => self.tf(T::NightEveningFrom, &[&time_text(v.from_min)]),
-            _ => String::new(),
-        };
-        (t, false)
-    }
-
-    /// Colours back to normal (app exit, sign-out): only if the app changed colours.
-    fn restore_colors(&mut self, reason: &str) {
-        if self.night_pending.take().is_some() {
-            unsafe { KillTimer(self.main_part, T_NIGHT) };
-        }
-        let r = self.night_light.finish();
-        if !r.is_empty() {
-            logfile::write(&format!("colours back ({reason})"));
-            for l in r {
-                logfile::write(&l);
+    /// T_NIGHT: the coalesced strength write is due.
+    fn on_night_timer(&mut self, ef: &mut Vec<Effect>) {
+        unsafe { KillTimer(self.main_part, T_NIGHT) };
+        if let Some(v) = self.night_pending.take() {
+            let finish = std::mem::take(&mut self.night_finish_pending);
+            let show_osd = std::mem::take(&mut self.night_osd_on_write);
+            self.write_strength_now(v, finish);
+            if finish {
+                self.redraw_panel();
+                self.redraw_settings();
+                if show_osd {
+                    ef.push(Effect::Osd);
+                }
             }
         }
+    }
+
+    /// T_NIGHT_CLEAR: the drag ended, field 70 goes off (not while a new drag or a write is still on its way).
+    fn on_night_clear_timer(&mut self, ef: &mut Vec<Effect>) {
+        unsafe { KillTimer(self.main_part, T_NIGHT_CLEAR) };
+        if !self.night_preview_active || self.night_shown.is_some() || self.night_pending.is_some() {
+            return;
+        }
+        match self.night.clear_preview() {
+            Ok(s) => {
+                self.night_preview_active = false;
+                self.night_clear_tries = 0;
+                self.night_status = Ok(s);
+            }
+            Err(e) => {
+                logfile::write(&format!("Windows Night light preview clear failed: {}", e.text()));
+                // the flag may still be there: kept as set (unknown too) and tried again a few times, the exit or the
+                // next drag clears it too. The OSD shows the first failure only.
+                self.night_preview_active = self.night.preview_set().unwrap_or(true);
+                self.night_status = self.night.status();
+                self.night_failed = true;
+                let first = self.night_clear_tries == 0;
+                self.retry_preview_clear();
+                self.redraw_panel();
+                self.redraw_settings();
+                if first {
+                    self.osd_kind = Osd::NightFailed;
+                    ef.push(Effect::Osd);
+                }
+            }
+        }
+    }
+
+    /// After a failed change the preview flag may still be set: T_NIGHT_CLEAR tries again in a second, at most
+    /// NIGHT_CLEAR_TRIES times in a row (a success starts the count again).
+    fn retry_preview_clear(&mut self) {
+        if self.night_preview_active && self.night_clear_tries < NIGHT_CLEAR_TRIES {
+            self.night_clear_tries += 1;
+            unsafe { SetTimer(self.main_part, T_NIGHT_CLEAR, NIGHT_SLOW_MS as u32, null()) };
+        }
+    }
+
+    /// The Night light part of the exit and of a sign-out or shutdown: a strength still waiting is written (and the
+    /// preview flag cleared after it), otherwise a preview flag still set is cleared, so field 70 never stays behind.
+    fn flush_night(&mut self) {
+        unsafe {
+            KillTimer(self.main_part, T_NIGHT);
+            KillTimer(self.main_part, T_NIGHT_CLEAR);
+        }
+        self.night_finish_pending = false;
+        self.night_osd_on_write = false;
+        if let Some(v) = self.night_pending.take().or_else(|| self.night_shown.take()) {
+            match self.night.set_strength(v) {
+                Ok(_) => self.night_preview_active = false,
+                Err(e) => {
+                    logfile::write(&format!("Windows Night light strength {v} % on exit failed: {}", e.text()));
+                    self.night_preview_active = self.night.preview_set().unwrap_or(true);
+                }
+            }
+        } else if self.night_preview_active {
+            let rem = night_light::PREVIEW_PULSE_MS.saturating_sub(now_ms().saturating_sub(self.night_write_ms));
+            night_light::thread_pause(rem);
+            match self.night.clear_preview() {
+                Ok(_) => self.night_preview_active = false,
+                Err(e) => {
+                    logfile::write(&format!("Windows Night light preview clear on exit failed: {}", e.text()));
+                    self.night_preview_active = self.night.preview_set().unwrap_or(true);
+                }
+            }
+        }
+    }
+
+    fn finish_strength_osd(&mut self) {
+        self.osd_kind = match &self.night_status {
+            Ok(s) if !self.night_failed => {
+                logfile::write(&format!("Windows Night light strength {} % ({} K)", s.strength, s.kelvin));
+                Osd::Night(Some(s.strength))
+            }
+            _ => Osd::NightFailed,
+        };
+    }
+
+    /// Strength from a slider (panel or settings). Coalesced by `night_write_wait_ms` so the live preview stays smooth
+    /// during short drags while keeping the CloudStore stamp bounded near the clock on long drags and rapid clicks.
+    /// Returns true when the write ran now (so a finished drag can show the OSD right away).
+    fn apply_strength(&mut self, v: u8, finish: bool, want_osd: bool) -> bool {
+        let wait = night_write_wait_ms(now_ms().saturating_sub(self.night_write_ms), self.night.stamp_ahead_s(), self.night_on());
+        if wait > 0 {
+            if self.night_pending.is_none() {
+                unsafe { SetTimer(self.main_part, T_NIGHT, wait, null()) };
+            }
+            if self.night_preview_active {
+                unsafe { KillTimer(self.main_part, T_NIGHT_CLEAR) };
+            }
+            self.night_pending = Some(v);
+            if finish {
+                self.night_finish_pending = true;
+                self.night_osd_on_write |= want_osd;
+            }
+            return false;
+        }
+        self.night_pending = None;
+        self.night_finish_pending = false;
+        self.night_osd_on_write = false;
+        self.write_strength_now(v, finish);
+        true
+    }
+
+    /// A slider moved to strength `v`: shown at once, written coalesced.
+    fn change_strength(&mut self, v: u8) {
+        if self.night_shown == Some(v) || self.night_error() {
+            return;
+        }
+        self.night_shown = Some(v);
+        self.apply_strength(v, false, false);
+    }
+
+    /// End of a strength drag: writes the last value (or defers it to T_NIGHT if within the throttle window) and
+    /// schedules T_NIGHT_CLEAR to turn field 70 off without blocking the UI thread. Returns true when the OSD should show now.
+    fn end_strength_drag(&mut self, want_osd: bool) -> bool {
+        let Some(v) = self.night_shown.take() else { return false };
+        let show_now = if self.night_pending.is_some() || !self.night_status.as_ref().is_ok_and(|s| s.strength == v) {
+            self.apply_strength(v, true, want_osd) && want_osd
+        } else {
+            if self.night_preview_active {
+                let rem = night_light::PREVIEW_PULSE_MS.saturating_sub(now_ms().saturating_sub(self.night_write_ms)).max(1) as u32;
+                unsafe { SetTimer(self.main_part, T_NIGHT_CLEAR, rem, null()) };
+            }
+            self.finish_strength_osd();
+            want_osd
+        };
+        self.redraw_panel();
+        self.redraw_settings();
+        show_now
     }
 
     fn save_state(&self) {
@@ -1366,8 +1733,10 @@ impl App {
         self.unregister_hotkeys();
         for i in 0..HOTKEY_COUNT {
             let s = self.settings.hotkeys[i];
-            // a turned off hotkey ("" in config.json) is not registered and is not a conflict
-            self.hotkeys_ok[i] = s.is_none() || unsafe { RegisterHotKey(self.main_part, i as i32 + 1, s.mods, s.vk) } != 0;
+            // a turned off hotkey ("" in config.json) is not registered and is not a conflict; the two on and off hotkeys
+            // do not repeat while held (MOD_NOREPEAT), so holding Ctrl+Alt+End does not switch the Night light again and again
+            let mods = hotkey_mods(i, s.mods);
+            self.hotkeys_ok[i] = s.is_none() || unsafe { RegisterHotKey(self.main_part, i as i32 + 1, mods, s.vk) } != 0;
         }
     }
 
@@ -1398,10 +1767,7 @@ impl App {
                 ef.push(Effect::Osd);
             }
             HK_NIGHT => {
-                self.toggle_night();
-                let on = self.night_on();
-                logfile::write(&format!("night light {} by hotkey", if on { "on" } else { "off" }));
-                self.osd_kind = Osd::Night(on.then_some(self.settings.night.k));
+                self.toggle_night("by hotkey");
                 ef.push(Effect::Osd);
             }
             _ => {}
@@ -1414,8 +1780,8 @@ impl App {
             logfile::write("dimlark exits");
             session_notifications(self.main_part, false);
         }
-        // colours must not stay warm after the app exits
-        self.restore_colors("app exit");
+        // a strength still waiting for its write is written (and preview cleared so field 70 never stays stuck)
+        self.flush_night();
         self.closing = true;
         self.hook_off();
         self.unregister_hotkeys();
@@ -1506,11 +1872,11 @@ impl App {
             return Some(Element::Evening);
         }
         let yn = night_y(n);
-        let (t0, t1) = temp_band(n);
-        if (t0..t1).contains(&y) && (TEMP_X0 - 12.0..TEMP_X1 + 12.0).contains(&x) {
-            return Some(Element::Temperature);
+        let cy = strength_cy(n);
+        if !self.night_error() && (cy - 12.0..cy + 12.0).contains(&y) && (STRENGTH_X0 - 12.0..STRENGTH_X1 + 12.0).contains(&x) {
+            return Some(Element::Strength);
         }
-        if (yn - 4.0..yn + 44.0).contains(&y) && (1.0..PW - 1.0).contains(&x) {
+        if (yn - 4.0..yn + 60.0).contains(&y) && (1.0..PW - 1.0).contains(&x) {
             return Some(Element::Night);
         }
         let yp = footer_y(n);
@@ -1520,15 +1886,102 @@ impl App {
         None
     }
 
-    /// Row under the cursor for the wheel over the panel (outside the monitor rows the main slider).
-    fn wheel_row(&self, x: f32, y: f32) -> Element {
-        for i in 0..self.monitors.len() {
-            let y0 = monitor_y(i);
-            if (y0..y0 + 52.0).contains(&y) && x >= 0.0 {
-                return Element::Mon(i);
-            }
+    /// Row under the cursor for the wheel over the panel (wheel_target).
+    fn wheel_row(&self, x: f32, y: f32) -> Option<Element> {
+        wheel_target(self.monitors.len(), x, y, self.night_error())
+    }
+
+    /// The wheel over the strength slider: one step of the wheel setting, written like a short drag (coalesced, then the
+    /// preview flag is cleared). Returns true when the OSD should show now.
+    fn wheel_strength(&mut self, step: i32) -> bool {
+        let Some(cur) = self.night_strength() else { return false };
+        let v = (cur as i32 + step).clamp(0, 100) as u8;
+        if v == cur {
+            return false;
         }
-        Element::Main
+        self.change_strength(v);
+        self.redraw_band(strength_band(self.monitors.len()));
+        self.end_strength_drag(true)
+    }
+
+    fn panel_focus_order(&self) -> Vec<Element> {
+        let mon_ok: Vec<bool> = self.monitors.iter().map(|m| m.brightness.is_some()).collect();
+        panel_focus_order(mon_ok.iter().any(|&b| b), &mon_ok, self.night_error())
+    }
+
+    /// Moves the keyboard focus of the panel (`ring`: shown, after a key) and redraws the old and the new place.
+    fn set_focus(&mut self, e: Option<Element>, ring: bool) {
+        if e == self.focus && ring == self.focus_ring {
+            return;
+        }
+        let old = self.focus;
+        self.focus = e;
+        self.focus_ring = ring;
+        self.redraw_element(old);
+        self.redraw_element(e);
+    }
+
+    /// Keys in the panel: Tab and Shift+Tab move the focus, arrows 1%, Page Up and Down 10%, Home and End the ends of
+    /// a slider, Space and Enter switch or open, Esc hides the panel. The strength is written like the wheel (coalesced).
+    fn panel_key(&mut self, vk: usize, ef: &mut Vec<Effect>) {
+        if vk == VK_ESCAPE {
+            ef.push(Effect::HidePanel);
+            return;
+        }
+        let order = self.panel_focus_order();
+        let cur = self.focus.filter(|f| order.contains(f));
+        if vk == VK_TAB {
+            let back = unsafe { GetKeyState(VK_SHIFT) } < 0;
+            self.set_focus(next_focus(&order, cur, back), true);
+            return;
+        }
+        let Some(f) = cur else {
+            // nothing focused yet: an arrow shows the focus on the first control, like Tab
+            if matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
+                self.set_focus(order.first().copied(), true);
+            }
+            return;
+        };
+        self.set_focus(Some(f), true);
+        let activate = vk == VK_SPACE || vk == VK_RETURN;
+        match f {
+            Element::Main => {
+                if let Some(cur) = self.main_value() {
+                    if let Some(v) = slider_key(vk, cur, 1, 10) {
+                        self.step_all(v - cur);
+                    }
+                }
+            }
+            Element::Mon(i) => {
+                if let Some(cur) = self.monitors.get(i).and_then(|m| m.brightness) {
+                    if let Some(v) = slider_key(vk, cur, 1, 10) {
+                        self.step_one(i, v - cur);
+                    }
+                }
+            }
+            Element::Strength => {
+                if let Some(cur) = self.night_strength().map(i32::from) {
+                    if let Some(v) = slider_key(vk, cur, 1, 10) {
+                        if self.wheel_strength(v - cur) {
+                            ef.push(Effect::Osd);
+                        }
+                    }
+                }
+            }
+            Element::Evening if activate => self.toggle_evening(),
+            Element::Night if activate && self.night_error() => ef.push(Effect::OpenNightSettings),
+            Element::Night if activate => {
+                self.toggle_night("in the panel");
+                if self.night_failed {
+                    ef.push(Effect::Osd);
+                }
+            }
+            Element::Gear if activate => {
+                ef.push(Effect::HidePanel);
+                ef.push(Effect::Config);
+            }
+            _ => {}
+        }
     }
 
     /// Dragging: writes and redraws only when the value changes (a move of less than 1 % does nothing).
@@ -1549,16 +2002,11 @@ impl App {
                     self.manual_change();
                 }
             }
-            Some(Element::Temperature) => {
-                let k = temp_from_x(x, TEMP_X0, TEMP_X1);
-                let was = self.night_on();
-                self.change_temperature(k, true);
-                if was != self.night_on() {
-                    // the switch and the caption are in the static layer
-                    self.static_layer = None;
-                    self.redraw_panel();
-                } else {
-                    self.redraw_band(temp_band(self.monitors.len()));
+            Some(Element::Strength) => {
+                let before = self.night_shown;
+                self.change_strength(strength_from_x(x, STRENGTH_X0, STRENGTH_X1));
+                if self.night_shown != before {
+                    self.redraw_band(strength_band(self.monitors.len()));
                 }
             }
             _ => {}
@@ -1613,8 +2061,8 @@ impl App {
             Some(Element::Main) => self.redraw_band(MAIN_BAND),
             Some(Element::Mon(i)) => self.redraw_band(monitor_band(i)),
             Some(Element::Evening) => self.redraw_band((evening_y(n) - 6.0, evening_y(n) + 42.0)),
-            Some(Element::Night) => self.redraw_band((night_y(n) - 6.0, night_y(n) + 46.0)),
-            Some(Element::Temperature) => self.redraw_band(temp_band(n)),
+            Some(Element::Night) => self.redraw_band((night_y(n) - 6.0, night_y(n) + 66.0)),
+            Some(Element::Strength) => self.redraw_band(strength_band(n)),
             Some(Element::Gear) => self.redraw_band((footer_y(n), panel_height(n))),
             None => {}
         }
@@ -1625,7 +2073,10 @@ impl App {
         let (x, y) = ((lp & 0xFFFF) as i16 as f32 / s, ((lp >> 16) & 0xFFFF) as i16 as f32 / s);
         match msg {
             WM_LBUTTONDOWN => {
-                match self.panel_element(x, y) {
+                let hit = self.panel_element(x, y);
+                // a click moves the focus there and hides the ring (it shows again with the next key)
+                self.set_focus(hit.or(self.focus), false);
+                match hit {
                     Some(p @ (Element::Main | Element::Mon(_))) => {
                         if let Element::Mon(i) = p {
                             if self.monitors[i].brightness.is_none() {
@@ -1644,16 +2095,18 @@ impl App {
                         self.redraw_element(Some(p));
                     }
                     Some(Element::Evening) => self.toggle_evening(),
+                    Some(Element::Night) if self.night_error() => ef.push(Effect::OpenNightSettings),
                     Some(Element::Night) => {
-                        self.toggle_night();
-                        let on = self.night_on();
-                        logfile::write(&format!("night light {} in the panel", if on { "on" } else { "off" }));
+                        self.toggle_night("in the panel");
+                        if self.night_failed {
+                            ef.push(Effect::Osd);
+                        }
                     }
-                    Some(Element::Temperature) => {
-                        self.dragging = Some(Element::Temperature);
+                    Some(Element::Strength) => {
+                        self.dragging = Some(Element::Strength);
                         ef.push(Effect::Capture(self.panel));
                         self.drag(x);
-                        self.redraw_element(Some(Element::Temperature));
+                        self.redraw_element(Some(Element::Strength));
                     }
                     Some(Element::Gear) => {
                         ef.push(Effect::HidePanel);
@@ -1698,8 +2151,8 @@ impl App {
                     self.drag(x);
                     self.dragging = None;
                     ef.push(Effect::Release);
-                    if p == Element::Temperature {
-                        self.end_temperature_drag();
+                    if p == Element::Strength && self.end_strength_drag(true) {
+                        ef.push(Effect::Osd);
                     }
                     self.finish_draw();
                     // main slider: after release it shows the average of the real values
@@ -1711,8 +2164,8 @@ impl App {
             WM_CAPTURECHANGED => {
                 if lp != self.panel {
                     if let Some(p) = self.dragging.take() {
-                        if p == Element::Temperature {
-                            self.end_temperature_drag();
+                        if p == Element::Strength {
+                            self.end_strength_drag(false);
                         }
                         self.finish_draw();
                         self.redraw_element(Some(p));
@@ -1729,16 +2182,20 @@ impl App {
                 if steps != 0 {
                     let step = steps * self.settings.step;
                     match self.wheel_row(p.x as f32 / s, p.y as f32 / s) {
-                        Element::Mon(i) => self.step_one(i, step),
-                        _ => self.step_all(step),
+                        Some(Element::Mon(i)) => self.step_one(i, step),
+                        Some(Element::Strength) => {
+                            if self.wheel_strength(step) {
+                                ef.push(Effect::Osd);
+                            }
+                        }
+                        Some(_) => self.step_all(step),
+                        None => {}
                     }
                 }
                 Some(0)
             }
             WM_KEYDOWN => {
-                if wp == VK_ESCAPE {
-                    ef.push(Effect::HidePanel);
-                }
+                self.panel_key(wp, ef);
                 Some(0)
             }
             WM_ACTIVATE => {
@@ -1802,7 +2259,7 @@ impl App {
         };
         let mon: Vec<String> = self.monitors.iter().map(|m| format!("{}/{:?}/{:?}", m.name, self.monitor_label(m), m.info.layout)).collect();
         format!(
-            "{s}|{w}x{h}|{:?}|{:?}|{hover:?}|{}|{}|{}|{:?}|{}|{:?}",
+            "{s}|{w}x{h}|{:?}|{:?}|{hover:?}|{}|{}|{}|{:?}|{}|{:?}|{:?}",
             self.lang,
             self.f,
             mon.join(";"),
@@ -1810,7 +2267,8 @@ impl App {
             self.settings.evening.enabled,
             (self.settings.hotkeys[HK_ALL_UP], self.settings.hotkeys[HK_ALL_DOWN]),
             self.night_on(),
-            self.night_label()
+            (self.night_error(), self.night_status.as_ref().is_ok_and(|s| s.schedule)),
+            self.slide.map(|(w, t0, _)| (w, now_ms().saturating_sub(t0).min(SWITCH_MS)))
         )
     }
 
@@ -1856,25 +2314,32 @@ impl App {
         k.icon(&ps.ik16, f.text, GLYPH_MOON, 17.0, yv, 20.0, 36.0);
         k.text(&ps.t14, f.text, self.t(T::EveningDimming), 49.0, yv, 240.0, 20.0, DT_LEFT);
         let mut caption = self.evening_label();
-        if k.width(&ps.t12, &caption) > 250.0 && caption == self.evening_label_text(false) {
+        if k.width(&ps.t12, &caption) > 242.0 && caption == self.evening_label_text(false) {
             caption = self.evening_label_text(true);
         }
-        k.text(&ps.t12, f.text2, &caption, 49.0, yv + 20.0, 252.0, 16.0, DT_LEFT | DT_END_ELLIPSIS);
-        switch(k, 303.0, yv + 8.0, self.settings.evening.enabled);
-        // night light: title, caption (until when, Windows limit) and switch; the temperature slider is in the dynamic layer
+        // ends at least 12 DIP before the switch
+        k.text(&ps.t12, f.text2, &caption, 49.0, yv + 20.0, 242.0, 16.0, DT_LEFT | DT_END_ELLIPSIS);
+        switch_at(k, 303.0, yv + 8.0, self.switch_pos(Slide::Evening, self.settings.evening.enabled));
+        // night light: title, "schedule in Windows" next to it when Windows has its schedule on, and the switch; the caption
+        // with the strength and the slider are in the dynamic layer (they change while dragging)
         let yn = night_y(n);
         if self.hover == Some(Element::Night) {
-            k.shape(5.0, yn - 4.0, PW - 10.0, 48.0, 4.0, f.above);
+            k.shape(5.0, yn - 4.0, PW - 10.0, 68.0, 4.0, f.above);
         }
-        k.icon(&ps.ik16, f.text, GLYPH_NIGHT, 17.0, yn, 20.0, 40.0);
+        k.icon(&ps.ik16, f.text, GLYPH_NIGHT, 17.0, yn, 20.0, 36.0);
         let title = self.t(T::NightLight);
-        k.text(&ps.t14, f.text, title, 49.0, yn, 150.0, 20.0, DT_LEFT);
-        let (caption, error) = self.night_label();
-        if !caption.is_empty() {
+        k.text(&ps.t14, f.text, title, 49.0, yn, 240.0, 20.0, DT_LEFT);
+        if !self.night_error() && self.night_status.as_ref().is_ok_and(|s| s.schedule) {
             let x = 49.0 + k.width(&ps.t14, title) + 8.0;
-            k.text(&ps.t12, if error { f.error } else { f.text2 }, &caption, x, yn + 2.0, 295.0 - x, 18.0, DT_LEFT | DT_END_ELLIPSIS);
+            let hint = self.t(T::NightScheduleHint);
+            // only when it fits next to the title (the settings show the schedule anyway)
+            if x + k.width(&ps.t12, hint) <= 295.0 {
+                k.text(&ps.t12, f.text2, hint, x, yn + 2.0, 295.0 - x, 18.0, DT_LEFT);
+            }
         }
-        switch(k, 303.0, yn + 10.0, self.night_on());
+        if !self.night_error() {
+            switch_at(k, 303.0, yn + 8.0, self.switch_pos(Slide::Night, self.night_on()));
+        }
         // footer: hotkey hints and settings
         let cy = yp + 25.0;
         let up = self.settings.hotkeys[HK_ALL_UP];
@@ -1910,23 +2375,45 @@ impl App {
             self.slider(k, MON_X0, MON_X1, cy, m.brightness, false, self.hover == Some(Element::Mon(i)) || self.dragging == Some(Element::Mon(i)));
             k.text(&ps.t14, f.text, &m.brightness.map(|v| self.pct(v)).unwrap_or_default(), 297.0, cy - 10.0, 46.0, 20.0, DT_RIGHT);
         }
-        // night light temperature slider and the value "4000 K" (muted while the light is off)
-        let cy = temp_cy(self.monitors.len());
-        let temp_k = self.settings.night.k;
-        let above = self.hover == Some(Element::Temperature) || self.dragging == Some(Element::Temperature);
-        let on = self.night_on();
-        if on {
-            self.slider(k, TEMP_X0, TEMP_X1, cy, Some(temp_percent(temp_k)), false, above);
-        } else {
-            // night light off: the slider is muted (like a switch that is off), dragging turns it on
-            let cx = TEMP_X0 + (TEMP_X1 - TEMP_X0) * temp_percent(temp_k) as f32 / 100.0;
-            k.shape(TEMP_X0, cy - 2.0, TEMP_X1 - TEMP_X0, 4.0, 2.0, f.trace);
-            k.circle(cx, cy, 10.0, f.thumb_border);
-            k.circle(cx, cy, 9.0, f.thumb);
-            k.circle(cx, cy, if above { 7.0 } else { 6.0 }, f.off);
+        // night light: caption with the strength and the slider (muted while the light is off); when Windows Night light
+        // cannot be controlled, the error and the way out (a click opens its Windows settings) instead of the slider
+        let n = self.monitors.len();
+        let yn = night_y(n);
+        let cy = strength_cy(n);
+        if self.night_error() {
+            k.text(&ps.t12, f.error, self.t(T::NightCantControl), 49.0, yn + 20.0, 294.0, 16.0, DT_LEFT | DT_END_ELLIPSIS);
+            k.text(&ps.t12, f.accent, self.t(T::NightOpenSettings), 49.0, cy - 8.0, 294.0, 16.0, DT_LEFT | DT_END_ELLIPSIS);
+            return;
         }
-        let c = if on { f.text } else { f.text2 };
-        k.text(&ps.t12, c, &self.tf(T::Kelvin, &[&temp_k.to_string()]), TEMP_X1 + 14.0, cy - 9.0, 295.0 - TEMP_X1 - 14.0, 18.0, DT_LEFT);
+        let v = self.night_strength().unwrap_or(0);
+        k.text(&ps.t12, f.text2, self.t(T::NightWindows), 49.0, yn + 20.0, 252.0, 16.0, DT_LEFT | DT_END_ELLIPSIS);
+        let above = self.hover == Some(Element::Strength) || self.dragging == Some(Element::Strength);
+        self.strength_slider(k, STRENGTH_X0, STRENGTH_X1, cy, v, above);
+        k.text(&ps.t14, self.strength_value_colour(f), &self.pct(v as i32), MON_X1, cy - 10.0, 46.0, 20.0, DT_RIGHT);
+    }
+
+    /// The strength value: muted with its slider while the light is off.
+    fn strength_value_colour(&self, f: Colors) -> u32 {
+        if self.night_on() {
+            f.text
+        } else {
+            f.text2
+        }
+    }
+
+    /// The Night light strength slider (panel and settings alike): muted while the light is off, like a switch that is
+    /// off; the strength can still be set, as in Windows.
+    fn strength_slider(&self, k: &K, x0: f32, x1: f32, cy: f32, v: u8, above: bool) {
+        if self.night_on() {
+            self.slider(k, x0, x1, cy, Some(v as i32), false, above);
+            return;
+        }
+        let f = k.f;
+        let cx = x0 + (x1 - x0) * v as f32 / 100.0;
+        k.shape(x0, cy - 2.0, x1 - x0, 4.0, 2.0, f.trace);
+        k.circle(cx, cy, 10.0, f.thumb_border);
+        k.circle(cx, cy, 9.0, f.thumb);
+        k.circle(cx, cy, if above { 7.0 } else { 6.0 }, f.off);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1955,7 +2442,7 @@ impl App {
         };
         let s = if self.is_normal() { monitor_scale(hmon) } else { self.forced_scale.unwrap_or_else(|| monitor_scale(hmon)) };
         self.osd_scale = s;
-        let (w, h) = ((220.0 * s).round() as i32, (48.0 * s).round() as i32);
+        let (w, h) = ((osd_width(self.osd_kind) * s).round() as i32, (48.0 * s).round() as i32);
         let (x, y) = match monitor_work_area(hmon) {
             Some((_, p)) => ((p.left + p.right - w) / 2, p.bottom - h - (24.0 * s).round() as i32),
             None => (100, 100),
@@ -1968,23 +2455,32 @@ impl App {
     fn draw_osd(&self, k: &K) {
         let f = k.f;
         let ps = k.ps;
-        k.fill(0.0, 0.0, 220.0, 48.0, f.surface);
+        let w = osd_width(self.osd_kind);
+        k.fill(0.0, 0.0, w, 48.0, f.surface);
+        // a text indicator: the icon and the text centred together, so a short English text has no empty right half
+        let text_osd = |glyph: &str, t: &str, c: u32| {
+            let x = osd_text_x(w, k.width(&ps.t14, t));
+            k.icon(&ps.ik16, c, glyph, x, 14.0, 20.0, 20.0);
+            k.text(&ps.t14, c, t, x + 32.0, 14.0, w - x - 32.0 - 16.0, 20.0, DT_LEFT);
+        };
         match self.osd_kind {
-            Osd::Evening(on) => {
-                k.icon(&ps.ik16, f.text, GLYPH_MOON, 16.0, 14.0, 20.0, 20.0);
-                k.text(&ps.t14, f.text, self.t(if on { T::OsdEveningOn } else { T::OsdEveningOff }), 48.0, 14.0, 160.0, 20.0, DT_LEFT);
+            Osd::Evening(on) => text_osd(GLYPH_MOON, self.t(if on { T::OsdEveningOn } else { T::OsdEveningOff }), f.text),
+            // off: the text with a muted icon, so it differs from a strength at a glance
+            Osd::Night(None) => {
+                let x = osd_text_x(w, k.width(&ps.t14, self.t(T::OsdNightOff)));
+                k.icon(&ps.ik16, f.text2, GLYPH_NIGHT, x, 14.0, 20.0, 20.0);
+                k.text(&ps.t14, f.text, self.t(T::OsdNightOff), x + 32.0, 14.0, w - x - 32.0 - 16.0, 20.0, DT_LEFT);
             }
-            Osd::Night(kv) => {
-                k.icon(&ps.ik16, f.text, GLYPH_NIGHT, 16.0, 14.0, 20.0, 20.0);
-                let t = kv.map(|v| self.tf(T::OsdNight, &[&v.to_string()])).unwrap_or_else(|| self.t(T::OsdNightOff).into());
-                k.text(&ps.t14, f.text, &t, 48.0, 14.0, 160.0, 20.0, DT_LEFT);
-            }
+            Osd::NightFailed => text_osd(GLYPH_NIGHT, self.t(T::OsdNightFailed), f.error),
             kind => {
                 let v = match kind {
                     Osd::One(i) => self.monitors.get(i).and_then(|m| m.brightness),
+                    Osd::Night(kv) => kv.map(i32::from),
                     _ => self.main_value(),
                 };
-                if let Osd::One(i) = kind {
+                if let Osd::Night(_) = kind {
+                    k.icon(&ps.ik16, f.text, GLYPH_NIGHT, 16.0, 14.0, 20.0, 20.0);
+                } else if let Osd::One(i) = kind {
                     let layout: Vec<Layout> = self.monitors.iter().map(|m| m.info.layout).collect();
                     layout_map(k, 12.0, 11.0, 34.0, 26.0, &layout, Some(i));
                 } else {
@@ -2027,18 +2523,16 @@ impl App {
         (r - 214.0, r - 54.0)
     }
 
-    /// Night light temperature slider in the settings: x0, x1 (the value "4000 K" to its right).
-    fn slider_temp(&self) -> (f32, f32) {
-        let r = self.settings_width() - 28.0 - 16.0;
-        // left edge like the "to" slider in the From tab (aligned below each other), room for "4000 K" on the right
-        (r - 214.0, r - 74.0)
+    /// Night light strength slider in the settings: x0, x1 (the value "100%" to its right), like the "to" slider of the From tab.
+    fn slider_strength(&self) -> (f32, f32) {
+        self.slider_to()
     }
 
-    fn set_temp(&mut self, x: f32) {
-        let (x0, x1) = self.slider_temp();
-        let k = temp_from_x(x, x0, x1);
-        if k != self.settings.night.k {
-            self.change_temperature(k, false);
+    fn set_strength_from(&mut self, x: f32) {
+        let (x0, x1) = self.slider_strength();
+        let before = self.night_shown;
+        self.change_strength(strength_from_x(x, x0, x1));
+        if self.night_shown != before {
             self.redraw_settings();
             self.redraw_panel();
         }
@@ -2057,14 +2551,160 @@ impl App {
         }
     }
 
+    /// Visible height of the settings window in CSS units.
+    fn settings_view_h(&self) -> f32 {
+        let mut r = RECT::default();
+        unsafe { GetClientRect(self.settings_window, &mut r) };
+        (r.bottom - r.top) as f32 / self.settings_scale()
+    }
+
+    /// Scrolls the settings by `dy` CSS units (kept within the content; 0 only clamps after a resize).
+    fn scroll_settings(&mut self, dy: f32) {
+        let view_h = self.settings_view_h();
+        // minimised (client height 0): keep the position for the restore
+        if self.settings_window == 0 || view_h <= 0.0 {
+            return;
+        }
+        let v = settings_scroll_clamp(self.settings_scroll + dy, view_h);
+        if v != self.settings_scroll {
+            self.settings_scroll = v;
+            self.redraw_settings();
+        }
+    }
+
+    /// A point of the settings content (CSS units) on the screen, for a menu under a field.
+    fn settings_point(&self, px: f32, py: f32) -> (i32, i32) {
+        let s = self.settings_scale();
+        let mut point = POINT { x: (px * s) as i32, y: ((py - self.settings_scroll) * s) as i32 };
+        unsafe { ClientToScreen(self.settings_window, &mut point) };
+        (point.x, point.y)
+    }
+
+    /// Moves the keyboard focus to a settings row (ring shown) and scrolls so the row is whole.
+    fn focus_settings_row(&mut self, i: Option<usize>) {
+        if i != self.settings_focus {
+            self.settings_day = 0;
+        }
+        self.settings_focus = i;
+        self.settings_ring = i.is_some();
+        if let Some(i) = i {
+            let view_h = self.settings_view_h();
+            if view_h > 0.0 {
+                self.settings_scroll = settings_scroll_to(self.settings_scroll, TABS[i].1, view_h);
+            }
+        }
+        self.redraw_settings();
+    }
+
+    /// Space or Enter on a settings row: the same as a click on its control.
+    fn activate_settings_row(&mut self, i: usize, ef: &mut Vec<Effect>) {
+        let (kind, yk) = TABS[i];
+        let r = self.settings_width() - 28.0 - 16.0;
+        let menu = |a: &Self, c: Choice, x: f32| {
+            let (bx, by) = a.settings_point(x, yk + 42.0);
+            Effect::Menu(c, bx, by)
+        };
+        match kind {
+            Tab::Sk(i) => self.start_recording(i),
+            Tab::Wheel => ef.push(menu(self, Choice::Step, r - 88.0)),
+            Tab::Evening => self.toggle_evening(),
+            Tab::From => {
+                let (x0, _) = self.slider_to();
+                ef.push(menu(self, Choice::From, x0 - 30.0 - 88.0 - 20.0));
+            }
+            Tab::Morning => ef.push(menu(self, Choice::Morning, r - 88.0)),
+            Tab::DayLevel => {
+                let idx = self.day_monitors();
+                if let Some(&m) = idx.get(self.settings_day) {
+                    ef.push(menu(self, Choice::DayLevel(m), day_field_x(r, idx.len(), self.settings_day)));
+                }
+            }
+            Tab::NightSchedule => ef.push(Effect::OpenNightSettings),
+            Tab::NightStrength if self.night_error() => ef.push(Effect::OpenNightSettings),
+            Tab::NightStrength => {}
+            Tab::Startup => self.toggle_startup(),
+            Tab::Language => ef.push(menu(self, Choice::Language, r - LANGUAGE_W)),
+        }
+    }
+
+    /// Keys in the settings outside recording: Tab and Shift+Tab go through the rows, Up and Down too once a row has the
+    /// focus; on a slider row the arrows, Page Up, Page Down, Home and End change the value; Left and Right pick the
+    /// monitor of the morning row; Space and Enter work like a click. With no row focused the keys scroll.
+    fn settings_nav_key(&mut self, vk: usize, ef: &mut Vec<Effect>) {
+        if vk == VK_ESCAPE {
+            unsafe { PostMessageW(self.settings_window, WM_CLOSE, 0, 0) };
+            return;
+        }
+        let order: Vec<usize> = (0..TABS.len()).collect();
+        if vk == VK_TAB {
+            let back = unsafe { GetKeyState(VK_SHIFT) } < 0;
+            self.focus_settings_row(next_focus(&order, self.settings_focus, back));
+            return;
+        }
+        let row = self.settings_focus.filter(|_| self.settings_ring);
+        if let Some(i) = row {
+            let activate = vk == VK_SPACE || vk == VK_RETURN;
+            match TABS[i].0 {
+                Tab::From if !activate => {
+                    let cur = self.settings.evening.target;
+                    if let Some(v) = slider_key(vk, cur, 5, 20) {
+                        let v = v.clamp(MIN, MAX);
+                        if v != cur {
+                            self.settings.evening.target = v;
+                            self.save_config();
+                            self.tick();
+                            self.redraw_settings();
+                            self.redraw_panel();
+                        }
+                        return;
+                    }
+                }
+                Tab::NightStrength if !activate && !self.night_error() => {
+                    if let Some(cur) = self.night_strength().map(i32::from) {
+                        if let Some(v) = slider_key(vk, cur, 1, 10) {
+                            if self.wheel_strength(v - cur) {
+                                ef.push(Effect::Osd);
+                            }
+                            self.redraw_settings();
+                            return;
+                        }
+                    }
+                }
+                Tab::DayLevel if vk == VK_LEFT || vk == VK_RIGHT => {
+                    let n = self.day_monitors().len().max(1);
+                    self.settings_day = if vk == VK_RIGHT { (self.settings_day + 1) % n } else { (self.settings_day + n - 1) % n };
+                    self.redraw_settings();
+                    return;
+                }
+                _ if activate => {
+                    self.activate_settings_row(i, ef);
+                    return;
+                }
+                _ => {}
+            }
+            if vk == VK_DOWN || vk == VK_UP {
+                let next = if vk == VK_DOWN { (i + 1).min(TABS.len() - 1) } else { i.saturating_sub(1) };
+                self.focus_settings_row(Some(next));
+                return;
+            }
+        }
+        let page = (self.settings_view_h() - 52.0).max(52.0);
+        match vk {
+            VK_DOWN => self.scroll_settings(52.0),
+            VK_UP => self.scroll_settings(-52.0),
+            VK_NEXT => self.scroll_settings(page),
+            VK_PRIOR => self.scroll_settings(-page),
+            VK_END => self.scroll_settings(SETTINGS_H),
+            VK_HOME => self.scroll_settings(-SETTINGS_H),
+            _ => {}
+        }
+    }
+
     fn settings_key(&mut self, vk: u32, ef: &mut Vec<Effect>) {
         let Some(idx) = self.recording else {
-            if vk as usize == VK_ESCAPE {
-                unsafe { PostMessageW(self.settings_window, WM_CLOSE, 0, 0) };
-            }
+            self.settings_nav_key(vk as usize, ef);
             return;
         };
-        let _ = ef;
         if vk as usize == VK_ESCAPE {
             self.stop_recording();
             return;
@@ -2166,23 +2806,34 @@ impl App {
         }
         self.startup_error = None;
         self.settings.start_with_windows = new;
+        self.start_slide(Slide::Startup, new);
         self.save_config();
         self.redraw_settings();
     }
 
     fn settings_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, ef: &mut Vec<Effect>) -> Option<LRESULT> {
         let s = self.settings_scale();
-        let (x, y) = ((lp & 0xFFFF) as i16 as f32 / s, ((lp >> 16) & 0xFFFF) as i16 as f32 / s);
+        // content coordinates: the window may show the settings scrolled
+        let oy = self.settings_scroll;
+        let (x, y) = ((lp & 0xFFFF) as i16 as f32 / s, ((lp >> 16) & 0xFFFF) as i16 as f32 / s + oy);
         match msg {
             WM_LBUTTONDOWN => {
                 if self.recording.is_some() {
                     self.stop_recording();
                 }
                 let Some(tab) = self.settings_tab(x, y) else { return Some(0) };
+                // a click moves the focus to that row and hides the ring (it shows again with the next key)
+                if self.settings_focus != Some(tab) {
+                    self.settings_day = 0;
+                }
+                self.settings_focus = Some(tab);
+                if std::mem::take(&mut self.settings_ring) {
+                    self.redraw_settings();
+                }
                 let r = self.settings_width() - 28.0 - 16.0;
                 let window = self.settings_window;
                 let under = |px: f32, py: f32| {
-                    let mut point = POINT { x: (px * s) as i32, y: (py * s) as i32 };
+                    let mut point = POINT { x: (px * s) as i32, y: ((py - oy) * s) as i32 };
                     unsafe { ClientToScreen(window, &mut point) };
                     (point.x, point.y)
                 };
@@ -2217,13 +2868,14 @@ impl App {
                             ef.push(Effect::Menu(Choice::DayLevel(idx[j]), bx, by));
                         }
                     }
-                    Tab::NightAuto => self.toggle_night_auto(),
-                    Tab::Temperature => {
-                        let (x0, x1) = self.slider_temp();
+                    Tab::NightSchedule => ef.push(Effect::OpenNightSettings),
+                    Tab::NightStrength if self.night_error() => ef.push(Effect::OpenNightSettings),
+                    Tab::NightStrength => {
+                        let (x0, x1) = self.slider_strength();
                         if x >= x0 - 12.0 && x <= x1 + 12.0 {
-                            self.temp_dragging = true;
+                            self.strength_dragging = true;
                             ef.push(Effect::Capture(self.settings_window));
-                            self.set_temp(x);
+                            self.set_strength_from(x);
                         }
                     }
                     Tab::Startup => self.toggle_startup(),
@@ -2237,8 +2889,8 @@ impl App {
             WM_MOUSEMOVE => {
                 if self.drag_to {
                     self.set_to(x);
-                } else if self.temp_dragging {
-                    self.set_temp(x);
+                } else if self.strength_dragging {
+                    self.set_strength_from(x);
                 } else {
                     let h = self.settings_tab(x, y);
                     if h != self.settings_hover {
@@ -2256,12 +2908,13 @@ impl App {
                     self.tick();
                     self.redraw_panel();
                 }
-                if self.temp_dragging {
-                    self.set_temp(x);
-                    self.temp_dragging = false;
+                if self.strength_dragging {
+                    self.set_strength_from(x);
+                    self.strength_dragging = false;
                     ef.push(Effect::Release);
-                    self.end_temperature_drag();
-                    self.tick();
+                    if self.end_strength_drag(true) {
+                        ef.push(Effect::Osd);
+                    }
                 }
                 Some(0)
             }
@@ -2270,17 +2923,36 @@ impl App {
                     self.drag_to = false;
                     self.save_config();
                 }
-                if self.temp_dragging && lp != self.settings_window {
-                    self.temp_dragging = false;
-                    self.end_temperature_drag();
+                if self.strength_dragging && lp != self.settings_window {
+                    self.strength_dragging = false;
+                    self.end_strength_drag(false);
                 }
                 Some(0)
             }
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
+            WM_KEYDOWN => {
                 self.settings_key(wp as u32, ef);
                 Some(0)
             }
-            WM_SYSCHAR | WM_CHAR | WM_SYSKEYUP => Some(0),
+            WM_CHAR => Some(0),
+            WM_SYSKEYDOWN | WM_SYSCHAR | WM_SYSKEYUP => {
+                let take = settings_sys_key(msg, self.recording.is_some(), self.sys_taken);
+                if msg == WM_SYSKEYDOWN {
+                    self.sys_taken = take;
+                    if take {
+                        self.settings_key(wp as u32, ef);
+                    }
+                }
+                take.then_some(0)
+            }
+            WM_MOUSEWHEEL => {
+                let d = ((wp >> 16) & 0xFFFF) as i16 as f32;
+                self.scroll_settings(-d / 120.0 * 52.0);
+                Some(0)
+            }
+            WM_SIZE => {
+                self.scroll_settings(0.0);
+                None
+            }
             WM_ACTIVATE => {
                 if wp & 0xFFFF == WA_INACTIVE {
                     self.stop_recording();
@@ -2299,6 +2971,11 @@ impl App {
             }
             WM_DESTROY => {
                 self.settings_window = 0;
+                self.settings_scroll = 0.0;
+                self.settings_focus = None;
+                self.settings_ring = false;
+                self.settings_day = 0;
+                self.sys_taken = false;
                 self.canvas[1] = None;
                 self.recording = None;
                 self.register_hotkeys();
@@ -2322,7 +2999,8 @@ impl App {
     fn draw_settings(&self, k: &K, w: f32) {
         let f = k.f;
         let ps = k.ps;
-        k.fill(0.0, 0.0, w, SETTINGS_H.max(k.p.h as f32 / k.s), f.window);
+        let view_h = k.p.h as f32 / k.s;
+        k.fill(0.0, k.oy, w, view_h, f.window);
         k.text(&ps.h28, f.text, self.t(T::SettingsTitle), 28.0, 8.0, 400.0, 36.0, DT_LEFT);
         if let Some(e) = self.save_error.borrow().as_deref() {
             k.text(&ps.t12, f.error, e, 220.0, 8.0, w - 248.0, 36.0, DT_RIGHT);
@@ -2335,7 +3013,6 @@ impl App {
         let hk = &self.settings.hotkeys;
         let taken = |i: usize| self.is_normal() && !self.hotkeys_ok[i] && self.recording.is_none();
         let hotkey_error = |b: bool| b.then(|| self.t(T::HotkeyTaken).to_string());
-        let v = &self.settings.evening;
         for (i, &(kind, y)) in TABS.iter().enumerate() {
             let (ik, title, under, error): (&str, &str, String, Option<String>) = match kind {
                 Tab::Sk(HK_ALL_UP) => (GLYPH_SUN, self.t(T::HkAllBrighter), String::new(), hotkey_error(taken(HK_ALL_UP))),
@@ -2348,17 +3025,20 @@ impl App {
                 Tab::From => ("\u{E823}", self.t(T::From), String::new(), None),
                 Tab::Morning => (GLYPH_SUN, self.t(T::MorningRow), String::new(), None),
                 Tab::DayLevel => (GLYPH_SUN_SMALL, self.t(T::MorningLevels), self.t(T::MorningLevelsSub).into(), None),
-                Tab::NightAuto => (
+                Tab::NightSchedule => (
                     GLYPH_NIGHT,
-                    self.t(T::NightAutoRow),
-                    self.tf(T::NightAutoSub, &[&time_text(v.from_min), &v.fade_min.to_string(), &time_text(v.morning_min)]),
-                    None,
+                    self.t(T::NightScheduleRow),
+                    match &self.night_status {
+                        Ok(s) => self.t(if s.schedule { T::NightScheduleOn } else { T::NightScheduleOff }).into(),
+                        Err(_) => String::new(),
+                    },
+                    self.night_error().then(|| self.t(T::NightCantControl).to_string()),
                 ),
-                Tab::Temperature => (
-                    "\u{E9CA}",
-                    self.t(T::NightTempRow),
-                    self.t(T::NightTempSub).into(),
-                    self.night_light.limited_to().map(|h| self.tf(T::NightTempLimit, &[&h.to_string()])),
+                Tab::NightStrength => (
+                    GLYPH_NIGHT,
+                    self.t(T::NightStrengthRow),
+                    self.t(if self.night_on() || self.night_error() { T::NightStrengthSub } else { T::NightStrengthSubOff }).into(),
+                    self.night_error().then(|| self.t(T::NightCantControl).to_string()),
                 ),
                 Tab::Startup => ("\u{E7E8}", self.t(T::StartWithWindows), self.t(T::StartWithWindowsSub).into(), self.startup_error.clone()),
                 Tab::Language => ("\u{E774}", self.t(T::LanguageRow), String::new(), None),
@@ -2410,20 +3090,19 @@ impl App {
                     let i = LANGUAGES.iter().position(|l| *l == self.settings.language).unwrap_or(0);
                     field_width(k, r - LANGUAGE_W, cy, LANGUAGE_W, self.t([T::LangAuto, T::LangEn, T::LangSk][i]));
                 }
-                Tab::Evening | Tab::NightAuto | Tab::Startup => {
-                    let on = match kind {
-                        Tab::Evening => self.settings.evening.enabled,
-                        Tab::NightAuto => self.settings.night.auto,
-                        _ => self.settings.start_with_windows,
-                    };
+                Tab::Evening | Tab::Startup => {
+                    let on = if kind == Tab::Evening { self.settings.evening.enabled } else { self.settings.start_with_windows };
                     k.text(&ps.t14, f.text, self.t(if on { T::On } else { T::Off }), r - 40.0 - 18.0 - 100.0, cy - 10.0, 100.0, 20.0, DT_RIGHT);
-                    switch(k, r - 40.0, cy - 10.0, on);
+                    let which = if kind == Tab::Evening { Slide::Evening } else { Slide::Startup };
+                    switch_at(k, r - 40.0, cy - 10.0, self.switch_pos(which, on));
                 }
-                Tab::Temperature => {
-                    let (x0, x1) = self.slider_temp();
-                    let temp_k = self.settings.night.k;
-                    k.text(&ps.t14, f.text, &self.tf(T::Kelvin, &[&temp_k.to_string()]), r - 64.0, cy - 10.0, 64.0, 20.0, DT_RIGHT);
-                    self.slider(k, x0, x1, cy, Some(temp_percent(temp_k)), false, self.temp_dragging);
+                Tab::NightSchedule => button(k, r, cy, self.t(T::NightOpenSettings)),
+                Tab::NightStrength if self.night_error() => button(k, r, cy, self.t(T::NightOpenSettings)),
+                Tab::NightStrength => {
+                    let (x0, x1) = self.slider_strength();
+                    let v = self.night_strength().unwrap_or(0) as i32;
+                    k.text(&ps.t14, self.strength_value_colour(f), &self.pct(v), r - 40.0, cy - 10.0, 40.0, 20.0, DT_RIGHT);
+                    self.strength_slider(k, x0, x1, cy, v as u8, self.strength_dragging);
                 }
                 Tab::From => {
                     let (x0, x1) = self.slider_to();
@@ -2441,8 +3120,20 @@ impl App {
                         let v = morning_target(&self.state, &m.info.id).map(|v| self.pct(v)).unwrap_or_else(|| "?".into());
                         field_width(k, day_field_x(r, n, j), cy, FIELD_DAY.0, &format!("{} {v}", self.label(m)));
                     }
+                    // with the keyboard on this row, Left and Right pick the field that Enter opens
+                    if self.settings_ring && self.settings_focus == Some(i) && n > 1 {
+                        let x = day_field_x(r, n, self.settings_day.min(n - 1));
+                        k.ring((x - 3.0, cy - 19.0, FIELD_DAY.0 + 6.0, 38.0, 6.0), f.accent);
+                    }
                 }
             }
+            if self.settings_ring && self.settings_focus == Some(i) {
+                k.ring((26.0, y - 2.0, kw + 4.0, 56.0, 6.0), f.accent);
+            }
+        }
+        // a window lower than the settings scrolls (wheel, arrows, Page Up and Down): a thin bar on the right shows where
+        if let Some((y0, h)) = scroll_thumb(k.oy, view_h) {
+            k.shape(w - 8.0, k.oy + y0, 4.0, h, 2.0, mix(f.window, f.text, 0.35));
         }
     }
 
@@ -2492,13 +3183,13 @@ impl App {
             if self.static_layer.as_ref().is_none_or(|(k, _)| *k != key) {
                 self.static_layer = Canvas::new(w, hh).map(|p| (key, p));
                 if let Some((_, st)) = &self.static_layer {
-                    self.draw_panel_static(&K { p: st, s, f: self.f, ps: &self.fonts[ip].1 });
+                    self.draw_panel_static(&K { p: st, s, f: self.f, ps: &self.fonts[ip].1, oy: 0.0 });
                 }
             }
         }
         let Some(p) = self.canvas[kind].as_ref() else { return };
         p.set_clip(Some(clip));
-        let k = K { p, s, f: self.f, ps: &self.fonts[ip].1 };
+        let k = K { p, s, f: self.f, ps: &self.fonts[ip].1, oy: if kind == 1 { self.settings_scroll } else { 0.0 } };
         match kind {
             0 => {
                 match &self.static_layer {
@@ -2506,6 +3197,9 @@ impl App {
                     None => self.draw_panel_static(&k),
                 }
                 self.draw_panel_dynamic(&k);
+                if let Some(e) = self.focus.filter(|_| self.focus_ring) {
+                    k.ring(panel_ring(self.monitors.len(), e), self.f.accent);
+                }
             }
             1 => self.draw_settings(&k, w as f32 / s),
             _ => self.draw_osd(&k),
@@ -2559,6 +3253,15 @@ impl App {
             WM_ERASEBKGND => return Some(1),
             WM_DIM_READ | WM_DIM_WRITTEN | WM_DIM_ERROR => {
                 self.on_reply(msg, wp, lp);
+                return Some(0);
+            }
+            WM_DIM_NIGHT => {
+                if wp == 0 {
+                    // Windows, the Settings app or dimlark itself changed Night light: show what the registry says now
+                    self.refresh_night(false);
+                } else {
+                    logfile::write(&night_light::watch_error_text(wp, lp));
+                }
                 return Some(0);
             }
             _ => {}
@@ -2652,12 +3355,9 @@ impl App {
                         self.retry_writes();
                     }
                     T_DRAW => self.finish_draw(),
-                    T_NIGHT => {
-                        unsafe { KillTimer(self.main_part, T_NIGHT) };
-                        if let Some(k) = self.night_pending.take() {
-                            self.apply_temperature(k, true);
-                        }
-                    }
+                    T_NIGHT => self.on_night_timer(ef),
+                    T_ANIM => self.on_slide_timer(),
+                    T_NIGHT_CLEAR => self.on_night_clear_timer(ef),
                     T_TRIM => {
                         unsafe { KillTimer(self.main_part, T_TRIM) };
                         let open = unsafe { IsWindowVisible(self.panel) != 0 || IsWindowVisible(self.osd) != 0 } || self.settings_window != 0;
@@ -2719,24 +3419,19 @@ impl App {
             }
             WM_ENDSESSION => {
                 if wp != 0 {
+                    // sign-out or Windows shutdown (the process may end without WM_CLOSE): a strength still waiting is
+                    // written and the live preview flag cleared, like on exit
+                    self.dragging = self.dragging.filter(|&p| p != Element::Strength);
+                    self.strength_dragging = false;
+                    self.flush_night();
                     self.save_state();
-                    // sign-out or Windows shutdown: colours to normal (the process may end without WM_CLOSE)
-                    self.restore_colors("end of the Windows session");
                 }
                 Some(0)
             }
             WM_WTSSESSION_CHANGE => {
-                match wp {
-                    // unlock: Windows may have reset the ramp; with night light on compare and set again
-                    WTS_SESSION_UNLOCK => {
-                        if self.night_light.k < night_light::K_NORMAL {
-                            for r in self.night_light.check() {
-                                logfile::write(&r);
-                            }
-                        }
-                    }
-                    WTS_SESSION_LOGOFF => self.restore_colors("sign-out"),
-                    _ => {}
+                // unlock: Night light may have changed while the PC was locked (its schedule); read it again
+                if wp == WTS_SESSION_UNLOCK {
+                    self.refresh_night(false);
                 }
                 Some(0)
             }
@@ -2762,6 +3457,7 @@ fn tray_icon_size() -> i32 {
 #[link(name = "user32")]
 extern "system" {
     fn DestroyIcon(h: HICON) -> BOOL;
+    fn SystemParametersInfoW(action: u32, param: u32, value: *mut std::ffi::c_void, ini: u32) -> BOOL;
 }
 
 /// Layout map: the Windows layout of the monitors (`monitors::layout_icon` of the `rcMonitor` rectangles, the same
@@ -2777,14 +3473,30 @@ fn layout_map(k: &K, x: f32, y: f32, w: f32, h: f32, m: &[Layout], sel: Option<u
     }
 }
 
-fn switch(k: &K, x: f32, y: f32, on: bool) {
-    if on {
+/// A switch with its knob at `p` (0 off, 1 on): in between the knob slides and the track fills with the accent.
+fn switch_at(k: &K, x: f32, y: f32, p: f32) {
+    if p >= 1.0 {
         k.shape(x, y, 40.0, 20.0, 10.0, k.f.accent);
         k.circle(x + 30.0, y + 10.0, 6.0, k.f.on_accent);
-    } else {
+    } else if p <= 0.0 {
         k.outline(x, y, 40.0, 20.0, 10.0, k.f.off);
         k.circle(x + 10.0, y + 10.0, 6.0, k.f.off);
+    } else {
+        k.shape(x, y, 40.0, 20.0, 10.0, mix(k.f.surface, k.f.accent, p));
+        k.outline(x, y, 40.0, 20.0, 10.0, mix(k.f.off, k.f.accent, p));
+        k.circle(x + 10.0 + 20.0 * p, y + 10.0, 6.0, mix(k.f.off, k.f.on_accent, p));
     }
+}
+
+/// Button (height 32) that ends at `r`, as wide as its text.
+fn button(k: &K, r: f32, cy: f32, t: &str) {
+    let f = k.f;
+    let w = k.width(&k.ps.t14, t) + 32.0;
+    let (x, y) = (r - w, cy - 16.0);
+    k.shape(x, y, w, 32.0, 4.0, f.field_bottom);
+    k.shape(x, y, w, 31.0, 4.0, f.field_border);
+    k.shape(x + 1.0, y + 1.0, w - 2.0, 29.0, 3.0, f.field);
+    k.text(&k.ps.t14, f.text, t, x, y, w, 31.0, DT_CENTER);
 }
 
 /// Drop-down field (88 x 32) with a value and an arrow.
@@ -2929,6 +3641,7 @@ fn run_effects(e: Effect) {
             Effect::ShowPanel => {
                 if let Some((h, x, y, w, hh)) = with_app(|a| {
                     a.panel_shown = true;
+                    a.refresh_night(true);
                     a.prepare_panel()
                 }) {
                     let is_normal = with_app(|a| a.is_normal()).unwrap_or(false);
@@ -2943,11 +3656,13 @@ fn run_effects(e: Effect) {
             Effect::HidePanel => {
                 if let Some((h, was_dragging)) = with_app(|a| {
                     let drag_values = a.dragging.take();
-                    if drag_values == Some(Element::Temperature) {
-                        a.end_temperature_drag();
+                    if drag_values == Some(Element::Strength) {
+                        a.end_strength_drag(false);
                     }
                     let was_dragging = drag_values.is_some();
                     a.hover = None;
+                    a.focus = None;
+                    a.focus_ring = false;
                     a.panel_shown = false;
                     (a.panel, was_dragging)
                 }) {
@@ -2979,6 +3694,19 @@ fn run_effects(e: Effect) {
                 }
             }
             Effect::Frame(h, dark, border) => set_frame(h, dark, border),
+            Effect::OpenNightSettings => {
+                // never from a snapshot (it only takes a picture); the demo may open it, it only shows the page
+                if with_app(|a| matches!(a.mode, Mode::Snapshot { .. })).unwrap_or(true) {
+                    return;
+                }
+                let r = ShellExecuteW(0, ws("open").as_ptr(), ws(night_light::SETTINGS_URI).as_ptr(), null(), null(), SW_SHOWNORMAL);
+                // ShellExecuteW returns a value above 32 on success
+                logfile::write(&if r > 32 {
+                    format!("Windows settings opened ({})", night_light::SETTINGS_URI)
+                } else {
+                    format!("Windows settings could not be opened ({}, error {r})", night_light::SETTINGS_URI)
+                });
+            }
             Effect::Osd => {
                 if let Some((h, x, y, w, hh, hl)) = with_app(|a| {
                     let (h, x, y, w, hh) = a.prepare_osd();
@@ -3024,7 +3752,7 @@ fn run_effects(e: Effect) {
                 let Some((h, mode)) = with_app(|a| {
                     let h = match &a.mode {
                         Mode::Snapshot { scene: Scene::Panel, .. } => a.panel,
-                        Mode::Snapshot { scene: Scene::Osd, .. } => a.osd,
+                        Mode::Snapshot { scene: Scene::Osd | Scene::OsdEvening | Scene::OsdNight, .. } => a.osd,
                         _ => a.settings_window,
                     };
                     (h, a.mode.clone())
@@ -3112,9 +3840,16 @@ fn open_settings() {
         let s = s_forced.unwrap_or_else(|| monitor_scale(hmon));
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let dpi = (monitor_scale(hmon) * 96.0).round() as u32;
-        let mut r = RECT { left: 0, top: 0, right: (SETTINGS_W * s).round() as i32, bottom: (SETTINGS_H * s).round() as i32 };
+        let full = (SETTINGS_H * s).round() as i32;
+        let mut r = RECT { left: 0, top: 0, right: (SETTINGS_W * s).round() as i32, bottom: full };
         AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let frame = (r.bottom - r.top) - full;
+        // never taller than the work area (the rest scrolls); the snapshot modes keep the whole height for the pictures
+        let client = match monitor_work_area(hmon) {
+            Some((_, p)) if !probe => settings_client_px(s, p.bottom - p.top, frame),
+            _ => full,
+        };
+        let (w, h) = (r.right - r.left, client + frame);
         let (x, y) = match monitor_work_area(hmon) {
             Some((_, p)) if !probe => ((p.left + p.right - w) / 2, ((p.top + p.bottom - h) / 2).max(p.top)),
             Some((c, _)) => (c.left + 40, c.top + 40),
@@ -3236,9 +3971,6 @@ pub fn run(v: Options) -> i32 {
             let mut n = Config::default();
             let frame = demo::get().frame.map(demo::frame);
             n.evening.enabled = frame.map_or(v.mode == Mode::Demo, |f| f.evening);
-            if let Some(k) = frame.and_then(|f| f.night_k) {
-                n.night.k = k;
-            }
             (n, None, None, EveningState::default())
         };
         let lang = v.lang.unwrap_or_else(|| i18n::resolve(&settings.language));
@@ -3247,6 +3979,30 @@ pub fn run(v: Options) -> i32 {
         }
         let dark = v.dark.unwrap_or_else(|| !light_theme());
         let f = night_light(dark);
+        // Windows Night light: the real registry only in normal mode; the demo modes get the samples of this PC in memory
+        // (on with --night or a night frame, strength 50 % or by the frame; nothing with --demo-night-error)
+        let mut night = if uses_real_registry(&v.mode) {
+            NightLight::new(Box::new(night_light::WinRegistry))
+        } else if demo::get().night_error {
+            NightLight::new(Box::new(night_light::FakeRegistry::new(None, None)))
+        } else {
+            let frame_night = demo::get().frame.and_then(|k| demo::frame(k).night);
+            let strength = frame_night.map_or(demo::NIGHT_DEMO_STRENGTH, |v| v.clamp(0, 100) as u8);
+            NightLight::new(Box::new(night_light::FakeRegistry::demo(v.night || frame_night.is_some(), strength)))
+        };
+        // a live preview flag (field 70) left by a dimlark that ended without its exit (killed, power cut) is cleared once
+        if is_normal && night.preview_set() == Ok(true) {
+            match night.clear_preview() {
+                Ok(_) => logfile::write("Windows Night light: a live preview flag left from before was cleared"),
+                Err(e) => logfile::write(&format!("Windows Night light: clearing a live preview flag left from before failed: {}", e.text())),
+            }
+        }
+        let night_status = night.status();
+        if let Err(e) = &night_status {
+            if is_normal {
+                logfile::write(&e.text());
+            }
+        }
         let tray_icon = if is_normal || v.tray { draw::create_icon(&draw::tray_pixels(tray_icon_size(), light_taskbar()), tray_icon_size()) } else { 0 };
         let app = App {
             mode: v.mode.clone(),
@@ -3286,6 +4042,8 @@ pub fn run(v: Options) -> i32 {
             hotkeys_ok: [true; HOTKEY_COUNT],
             recording: None,
             settings_hover: None,
+            settings_scroll: 0.0,
+            sys_taken: false,
             drag_to: false,
             // a Startup shortcut that points to another exe: shown, the switch repairs it
             startup_error: (is_normal && shortcut::startup_state(&std::env::current_exe().unwrap_or_default()) == shortcut::StartupState::Partial)
@@ -3306,15 +4064,23 @@ pub fn run(v: Options) -> i32 {
             tip_ms: 0,
             drawn_ms: 0,
             pending_band: None,
-            // test modes never change monitor colours
-            night_light: ColorController::new(
-                if uses_real_gamma(&v.mode) { Box::new(night_light::WinGamma::default()) } else { Box::new(night_light::NoGamma::default()) },
-                &[],
-            ),
+            night,
+            night_status,
+            night_failed: false,
+            night_shown: None,
             night_pending: None,
             night_write_ms: 0,
-            check_ms: 0,
-            temp_dragging: false,
+            night_preview_active: false,
+            night_clear_tries: 0,
+            night_finish_pending: false,
+            night_osd_on_write: false,
+            strength_dragging: false,
+            focus: None,
+            focus_ring: false,
+            settings_focus: None,
+            settings_ring: false,
+            settings_day: 0,
+            slide: None,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         for h in [panel, osd] {
@@ -3331,21 +4097,24 @@ pub fn run(v: Options) -> i32 {
                     mon.join(", "),
                     a.day_levels_text()
                 ));
-                // colours: the ramps are only read (a calibration stays; only a left-over night ramp of this app goes
-                // back to normal), then by the night light plan (tick)
-                for r in a.night_light.start() {
-                    logfile::write(&r);
+                // an error was written above
+                if let Ok(s) = &a.night_status {
+                    logfile::write(&format!(
+                        "Windows Night light: {}, strength {} % ({} K), schedule in Windows {}",
+                        if s.on { "on" } else { "off" },
+                        s.strength,
+                        s.kelvin,
+                        if s.schedule { "on" } else { "off" }
+                    ));
                 }
-                night_light::install_crash_guard();
+                // changes from Windows and the Settings app arrive as WM_DIM_NIGHT
+                night_light::watch(a.main_part, WM_DIM_NIGHT);
                 session_notifications(a.main_part, true);
                 a.add_tray_icon();
                 a.register_hotkeys();
             } else {
                 // demo: day levels of the made-up monitors with DDC/CI for the panel and the settings
                 a.state.day_levels = demo::day_levels(demo::get());
-                // night light by --night or the frame (on manually), otherwise off; NoGamma changes nothing
-                let frame_night = demo::get().frame.and_then(|k| demo::frame(k).night_k).is_some();
-                a.state.night = Some(NightState { manual: Some(v.night || frame_night), until: None });
                 if v.tray {
                     a.add_tray_icon();
                 }
@@ -3370,9 +4139,38 @@ pub fn run(v: Options) -> i32 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 match scene {
-                    Scene::Panel => run_effects(Effect::ShowPanel),
-                    Scene::Settings => open_settings(),
+                    Scene::Panel => {
+                        run_effects(Effect::ShowPanel);
+                        if let Some(i) = v.focus {
+                            with_app(|a| {
+                                let order = a.panel_focus_order();
+                                match order.get(i) {
+                                    Some(&e) => a.set_focus(Some(e), true),
+                                    None => snapshot_focus_fail(i, order.len()),
+                                }
+                            });
+                        }
+                    }
+                    Scene::Settings => {
+                        open_settings();
+                        if let Some(i) = v.focus {
+                            if i >= TABS.len() {
+                                snapshot_focus_fail(i, TABS.len());
+                            }
+                            with_app(|a| a.focus_settings_row(Some(i)));
+                        }
+                    }
                     Scene::Osd => run_effects(Effect::Osd),
+                    Scene::OsdEvening | Scene::OsdNight => {
+                        with_app(|a| {
+                            a.osd_kind = if *scene == Scene::OsdEvening {
+                                Osd::Evening(true)
+                            } else {
+                                Osd::Night(a.night_status.as_ref().ok().filter(|s| s.on).map(|s| s.strength))
+                            };
+                        });
+                        run_effects(Effect::Osd);
+                    }
                 }
                 SetTimer(main_part, T_SNAPSHOT, 900, null());
             }
@@ -3390,6 +4188,12 @@ pub fn run(v: Options) -> i32 {
         }
         0
     }
+}
+
+/// `--focus` past the end of the keyboard order: said on the console, no picture.
+fn snapshot_focus_fail(i: usize, n: usize) -> ! {
+    eprintln!("dimlark: --focus {i}: this scene has {n} places, use 0 to {}", n.saturating_sub(1));
+    std::process::exit(2);
 }
 
 #[link(name = "user32")]
@@ -3436,9 +4240,74 @@ mod tests {
         assert!(expand_order(3, 9) < 3);
     }
 
-    /// --demo and the snapshot modes never get the real colour ramp and never a path to the settings, even with --config.
+    /// The wheel over the panel: a monitor row that monitor, the strength slider the Night light strength (never the
+    /// brightness), the other rows below the monitors nothing.
     #[test]
-    fn test_modes_get_no_gamma_and_no_config_path() {
+    fn wheel_over_the_strength_slider_changes_the_strength() {
+        let n = 3;
+        assert_eq!(wheel_target(n, 100.0, 60.0, false), Some(Element::Main), "header: all monitors");
+        assert_eq!(wheel_target(n, 100.0, monitor_y(1) + 10.0, false), Some(Element::Mon(1)));
+        assert_eq!(wheel_target(n, 100.0, strength_cy(n), false), Some(Element::Strength));
+        let (b0, b1) = strength_band(n);
+        assert_eq!(wheel_target(n, 300.0, b0, false), Some(Element::Strength));
+        assert_eq!(wheel_target(n, 300.0, b1 - 0.5, false), Some(Element::Strength));
+        assert_eq!(wheel_target(n, 100.0, strength_cy(n), true), None, "Night light cannot be controlled: nothing");
+        assert_eq!(wheel_target(n, 100.0, evening_y(n) + 10.0, false), None, "evening row: nothing");
+        assert_eq!(wheel_target(n, 100.0, night_y(n) + 4.0, false), None, "Night light title: nothing");
+        assert_eq!(wheel_target(n, 100.0, footer_y(n) + 20.0, false), None, "footer: nothing");
+        assert_eq!(wheel_target(n, -1.0, strength_cy(n), false), None);
+    }
+
+    /// Alt+F4 and Alt+Space reach Windows unless a shortcut is being recorded.
+    #[test]
+    fn system_keys_reach_windows_outside_recording() {
+        assert!(!settings_sys_key(WM_SYSKEYDOWN, false, false), "Alt+F4: DefWindowProc closes the window");
+        assert!(!settings_sys_key(WM_SYSCHAR, false, false), "Alt+Space: DefWindowProc opens the window menu");
+        assert!(!settings_sys_key(WM_SYSKEYUP, false, false));
+        assert!(settings_sys_key(WM_SYSKEYDOWN, true, false), "recording: Alt+X is the new shortcut");
+        // the recording ended with that press: its WM_SYSCHAR and WM_SYSKEYUP stay with it (no beep, no menu)
+        assert!(settings_sys_key(WM_SYSCHAR, false, true));
+        assert!(settings_sys_key(WM_SYSKEYUP, false, true));
+        // the next Alt press outside recording goes to Windows again
+        assert!(!settings_sys_key(WM_SYSKEYDOWN, false, true));
+    }
+
+    /// 1920 x 1080 at 125 %: the work area is about 1020 px high (taskbar 60), the settings are 946 CSS units = 1183 px.
+    /// The window is cut to the work area and the rest scrolls, so Start with Windows and Language stay reachable.
+    #[test]
+    fn settings_fit_a_low_screen_and_scroll() {
+        let (s, work, frame) = (1.25, 1020, 39);
+        let client = settings_client_px(s, work, frame);
+        assert_eq!(client, work - frame);
+        let view = client as f32 / s;
+        assert!(view < tab_y(Tab::Language) + 52.0, "without scrolling the last row would be cut");
+        let max = settings_scroll_clamp(f32::MAX, view);
+        assert!(tab_y(Tab::Language) + 52.0 - max <= view, "scrolled to the end the last row is whole");
+        assert_eq!(settings_scroll_clamp(-50.0, view), 0.0);
+        let (top, h) = scroll_thumb(max, view).unwrap();
+        assert!((top + h - (view - 4.0)).abs() < 0.01, "at the end the bar touches the bottom");
+        assert_eq!(scroll_thumb(0.0, view).unwrap().0, 4.0);
+        // a screen high enough: the whole settings, no scrolling, no bar
+        assert_eq!(settings_client_px(1.0, 1400, 31), SETTINGS_H as i32);
+        assert_eq!(settings_scroll_clamp(100.0, SETTINGS_H), 0.0);
+        assert_eq!(scroll_thumb(0.0, SETTINGS_H), None);
+    }
+
+    #[test]
+    fn text_indicators_are_wide_enough() {
+        // the Slovak "evening dimming on" is 172.7 wide in Segoe UI Variable 14 (measured in the first gate)
+        assert!(osd_width(Osd::Evening(true)) - 48.0 - 16.0 >= 173.0);
+        assert_eq!(osd_width(Osd::Night(None)), osd_width(Osd::NightFailed));
+        assert_eq!(osd_width(Osd::Night(Some(50))), osd_width(Osd::All), "the strength has a bar like the brightness");
+        assert_eq!(osd_width(Osd::All), 220.0, "the brightness indicator keeps its size");
+        // the icon and a short text are centred together; a long text starts 16 from the edge
+        assert_eq!(osd_text_x(264.0, 100.0), 66.0);
+        assert_eq!(osd_text_x(264.0, 300.0), 16.0);
+    }
+
+    /// --demo and the snapshot modes never get the real registry and never a path to the settings, even with --config.
+    #[test]
+    fn test_modes_get_no_registry_and_no_config_path() {
         let file = Path::new("settings-test.json");
         let modes = [
             Mode::Demo,
@@ -3447,11 +4316,11 @@ mod tests {
             Mode::Snapshot { path: PathBuf::from("c.png"), scene: Scene::Osd },
         ];
         for m in &modes {
-            assert!(!uses_real_gamma(m), "{m:?}");
+            assert!(!uses_real_registry(m), "{m:?}");
             assert_eq!(config_path_for(m, Some(file)), None, "{m:?}");
             assert_eq!(config_path_for(m, None), None, "{m:?}");
         }
-        assert!(uses_real_gamma(&Mode::Normal));
+        assert!(uses_real_registry(&Mode::Normal));
         assert!(config_path_for(&Mode::Normal, Some(file)).is_some());
     }
 
@@ -3479,19 +4348,21 @@ mod tests {
 
     #[test]
     fn panel_layout_matches_visual() {
-        // panel: 3 monitors, height 404 (design) + night light row 40 + 12 = 456, rows of 52
-        assert_eq!(panel_height(3), 456.0);
+        // panel: 3 monitors, height 404 (design) + night light row 56 + 12 = 472, rows of 52
+        assert_eq!(panel_height(3), 476.0);
         assert_eq!(monitor_y(0), 122.0);
         assert_eq!(evening_y(3), 307.0);
         assert_eq!(night_y(3), 355.0);
-        assert_eq!(footer_y(3), 407.0);
-        // temperature slider: ends 2700 and 6400 K (6500 K = normal, the switch would not react), 4000 K at 34 %, in 100 K steps
-        assert_eq!(temp_from_x(TEMP_X0 - 30.0, TEMP_X0, TEMP_X1), 2700);
-        assert_eq!(temp_from_x(TEMP_X1 + 30.0, TEMP_X0, TEMP_X1), 6400);
-        assert!(temp_from_x(TEMP_X1, TEMP_X0, TEMP_X1) < night_light::K_NORMAL);
-        assert_eq!(temp_percent(4000), 34);
-        assert_eq!(temp_from_x(TEMP_X0 + (TEMP_X1 - TEMP_X0) * 0.34, TEMP_X0, TEMP_X1), 4000);
-        assert!(temp_band(3).1 <= footer_y(3), "slider above the footer");
+        assert_eq!(footer_y(3), 427.0);
+        // strength slider: 0 to 100 % like the Windows slider, under the caption, above the footer, clear of the switch
+        assert_eq!(strength_from_x(STRENGTH_X0 - 30.0, STRENGTH_X0, STRENGTH_X1), 0);
+        assert_eq!(strength_from_x(STRENGTH_X1 + 30.0, STRENGTH_X0, STRENGTH_X1), 100);
+        assert_eq!(strength_from_x(STRENGTH_X0 + (STRENGTH_X1 - STRENGTH_X0) * 0.27, STRENGTH_X0, STRENGTH_X1), 27);
+        assert!(strength_band(3).1 <= footer_y(3), "slider above the footer");
+        assert!(strength_cy(3) - 10.0 >= night_y(3) + 36.0, "the slider thumb is below the caption");
+        assert!(panel_ring(3, Element::Strength).1 >= night_y(3) + 36.0, "the focus ring of the strength is below the caption");
+        assert!(night_y(3) + 8.0 + 20.0 <= night_y(3) + 36.0, "the switch is above the slider");
+        assert_eq!(STRENGTH_X1, MON_X1, "the strength slider ends where the monitor sliders end");
         // settings tabs of 52 + 2, group headings 26 above the first tab of the group
         for w in TABS.windows(2) {
             assert!(w[1].1 - w[0].1 == 54.0 || w[1].1 - w[0].1 == 96.0, "{w:?}");
@@ -3523,5 +4394,452 @@ mod tests {
             assert_eq!(window_title(&m), "dimlark (demo)");
         }
         assert_eq!(window_class(&Mode::Normal, ""), CLASS);
+    }
+
+    #[test]
+    fn toggle_hotkeys_do_not_repeat() {
+        let base = config::MOD_CONTROL | config::MOD_ALT;
+        assert_eq!(hotkey_mods(HK_EVENING, base), base | MOD_NOREPEAT);
+        assert_eq!(hotkey_mods(HK_NIGHT, base), base | MOD_NOREPEAT);
+        for i in [HK_ALL_UP, HK_ALL_DOWN, HK_ONE_UP, HK_ONE_DOWN] {
+            assert_eq!(hotkey_mods(i, base), base, "brightness hotkey {i} repeats while held");
+        }
+    }
+
+    #[test]
+    fn night_write_coalescing_bounds_stamp_ahead() {
+        // live drag while on: 200 ms spacing until the stamp is 5 s ahead of the clock, then 1000 ms
+        assert_eq!(night_write_wait_ms(0, 0, true), NIGHT_DRAG_MS as u32);
+        assert_eq!(night_write_wait_ms(120, 0, true), 80);
+        assert_eq!(night_write_wait_ms(200, 0, true), 0);
+        assert_eq!(night_write_wait_ms(200, NIGHT_MAX_AHEAD_S, true), (NIGHT_SLOW_MS - 200) as u32);
+        assert_eq!(night_write_wait_ms(1000, NIGHT_MAX_AHEAD_S, true), 0);
+        // while off: always 1000 ms spacing (no live screen preview needed)
+        assert_eq!(night_write_wait_ms(250, 0, false), 750);
+        assert_eq!(night_write_wait_ms(1000, 0, false), 0);
+        // 10 s simulated drag (every 50 ms) using the same wait rule + real NightLight over FakeRegistry
+        let base_s = night_light::samples::STAMP + 10;
+        let now_ms = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let clk = now_ms.clone();
+        let reg = night_light::FakeRegistry::demo(true, 50);
+        let mut nl = NightLight::with_clock(Box::new(reg.clone()), Box::new(move || (base_s + clk.get() / 1000, 42)));
+        let mut last_write_ms = 0u64;
+        let mut wrote_once = false;
+        let mut max_ahead = 0u64;
+        for step in 0..200u64 {
+            let t = step * 50;
+            now_ms.set(t);
+            let elapsed = if wrote_once { t - last_write_ms } else { NIGHT_SLOW_MS };
+            if night_write_wait_ms(elapsed, nl.stamp_ahead_s(), true) == 0 {
+                let s = ((step * 3) % 101) as u8;
+                nl.set_strength_preview(s).unwrap();
+                last_write_ms = t;
+                wrote_once = true;
+                max_ahead = max_ahead.max(nl.stamp_ahead_s());
+            }
+        }
+        now_ms.set(now_ms.get() + night_light::PREVIEW_PULSE_MS);
+        nl.clear_preview().unwrap();
+        assert!(max_ahead <= NIGHT_MAX_AHEAD_S, "stamp stayed within {NIGHT_MAX_AHEAD_S} s during a 10 s drag, got {max_ahead}");
+        assert!(nl.stamp_ahead_s() <= NIGHT_MAX_AHEAD_S + 1);
+    }
+
+    // --- the App with a registry in memory (no window: HWND 0, timers do nothing, the log is off in tests) ---
+
+    fn test_app(reg: night_light::FakeRegistry) -> App {
+        let night = NightLight::with_clock(Box::new(reg), Box::new(|| (night_light::samples::STAMP + 100, 42)));
+        let night_status = night.status();
+        App {
+            mode: Mode::Demo,
+            lang: Lang::En,
+            demo_tray: false,
+            main_part: 0,
+            panel: 0,
+            osd: 0,
+            settings_window: 0,
+            dark_choice: None,
+            f: night_light(false),
+            forced_scale: None,
+            panel_scale: 1.0,
+            osd_scale: 1.0,
+            fonts: Vec::new(),
+            canvas: [None, None, None],
+            settings: Config::default(),
+            config_path: None,
+            state_path: None,
+            state: EveningState::default(),
+            monitors: Vec::new(),
+            generation: 0,
+            order: 0,
+            all_slider: AllSlider::default(),
+            all_idx: Vec::new(),
+            dragging: None,
+            dragged: 0,
+            hover: None,
+            tracking_leave: false,
+            tray_icon: 0,
+            window_icon: (0, 0),
+            tray: false,
+            msg_tray: 0,
+            hook: 0,
+            hook_permanent: false,
+            saw_motion: false,
+            hotkeys_ok: [true; HOTKEY_COUNT],
+            recording: None,
+            settings_hover: None,
+            settings_scroll: 0.0,
+            sys_taken: false,
+            drag_to: false,
+            startup_error: None,
+            save_error: Default::default(),
+            switch: PanelToggle::default(),
+            panel_shown: false,
+            morning_from: None,
+            interval: 0,
+            osd_kind: Osd::All,
+            wheel: Wheel::default(),
+            menu: Vec::new(),
+            snapshot_done: false,
+            closing: false,
+            loaded_ms: 0,
+            read_request: None,
+            static_layer: None,
+            tip_ms: 0,
+            drawn_ms: 0,
+            pending_band: None,
+            night,
+            night_status,
+            night_failed: false,
+            night_shown: None,
+            night_pending: None,
+            night_write_ms: 0,
+            night_preview_active: false,
+            night_clear_tries: 0,
+            night_finish_pending: false,
+            night_osd_on_write: false,
+            strength_dragging: false,
+            focus: None,
+            focus_ring: false,
+            settings_focus: None,
+            settings_ring: false,
+            settings_day: 0,
+            slide: None,
+        }
+    }
+
+    fn reg_settings(reg: &night_light::FakeRegistry) -> night_light::SettingsInfo {
+        night_light::decode_settings(reg.0.borrow().settings.as_ref().unwrap()).unwrap()
+    }
+    fn reg_strength(reg: &night_light::FakeRegistry) -> u8 {
+        night_light::strength_from_k(reg_settings(reg).kelvin)
+    }
+    fn reg_on(reg: &night_light::FakeRegistry) -> bool {
+        night_light::decode_state(reg.0.borrow().state.as_ref().unwrap()).unwrap().on
+    }
+    fn writes(reg: &night_light::FakeRegistry) -> usize {
+        reg.0.borrow().writes
+    }
+
+    /// Switch during a drag, the coalesced write still waiting (before T_NIGHT): the value is stored, then switched;
+    /// T_NIGHT coming after the switch writes nothing more.
+    #[test]
+    fn switch_before_the_waiting_strength_write() {
+        let reg = night_light::FakeRegistry::demo(false, 50);
+        let mut a = test_app(reg.clone());
+        a.night_write_ms = now_ms();
+        a.change_strength(80);
+        assert_eq!(a.night_pending, Some(80), "coalesced: waits for T_NIGHT");
+        a.toggle_night("test");
+        assert_eq!(a.night_pending, None);
+        assert!(reg_on(&reg));
+        assert_eq!(reg_strength(&reg), 80);
+        assert!(!reg_settings(&reg).preview);
+        let w = writes(&reg);
+        a.on_night_timer(&mut Vec::new());
+        a.end_strength_drag(false);
+        a.on_night_clear_timer(&mut Vec::new());
+        assert_eq!(writes(&reg), w, "nothing written twice after the switch");
+        assert!(!a.night_preview_active);
+    }
+
+    /// The other order: the strength was written with the preview flag (after T_NIGHT), the drag ended, and the switch
+    /// comes before T_NIGHT_CLEAR. The switch clears field 70, the late timer writes nothing.
+    #[test]
+    fn switch_after_the_preview_write_before_the_clear() {
+        let reg = night_light::FakeRegistry::demo(true, 50);
+        let mut a = test_app(reg.clone());
+        a.change_strength(80);
+        assert!(a.night_preview_active && reg_settings(&reg).preview);
+        a.end_strength_drag(false);
+        a.toggle_night("test");
+        assert!(!reg_on(&reg));
+        assert!(!reg_settings(&reg).preview);
+        assert!(!a.night_preview_active);
+        assert_eq!(reg_strength(&reg), 80);
+        let w = writes(&reg);
+        a.on_night_clear_timer(&mut Vec::new());
+        assert_eq!(writes(&reg), w);
+    }
+
+    /// A new drag starts before T_NIGHT_CLEAR of the last one: the flag stays during the new drag and goes off after it.
+    #[test]
+    fn new_drag_before_the_clear_keeps_the_flag_until_its_end() {
+        let reg = night_light::FakeRegistry::demo(true, 50);
+        let mut a = test_app(reg.clone());
+        a.change_strength(70);
+        a.end_strength_drag(false);
+        a.night_write_ms = now_ms();
+        a.change_strength(60);
+        assert_eq!(a.night_pending, Some(60));
+        a.on_night_clear_timer(&mut Vec::new());
+        assert!(reg_settings(&reg).preview, "not cleared in the middle of the new drag");
+        a.on_night_timer(&mut Vec::new());
+        assert_eq!(reg_strength(&reg), 60);
+        a.end_strength_drag(false);
+        a.on_night_clear_timer(&mut Vec::new());
+        assert!(!reg_settings(&reg).preview);
+        assert!(!a.night_preview_active);
+        assert_eq!(reg_strength(&reg), 60);
+    }
+
+    /// The clear fails (pokus B2-08): the flag is still known as set, and the exit clears it.
+    #[test]
+    fn failed_clear_is_remembered_and_the_exit_clears_it() {
+        let reg = night_light::FakeRegistry::demo(true, 50);
+        let mut a = test_app(reg.clone());
+        a.change_strength(70);
+        a.end_strength_drag(false);
+        reg.0.borrow_mut().fail_write = Some(night_light::Key::Settings);
+        let mut ef = Vec::new();
+        a.on_night_clear_timer(&mut ef);
+        assert!(matches!(ef.as_slice(), [Effect::Osd]));
+        assert_eq!(a.osd_kind, Osd::NightFailed);
+        assert!(a.night_preview_active, "the flag is still there");
+        assert!(reg_settings(&reg).preview);
+        reg.0.borrow_mut().fail_write = None;
+        a.flush_night();
+        assert!(!reg_settings(&reg).preview);
+        assert!(!a.night_preview_active);
+        assert_eq!(reg_strength(&reg), 70);
+    }
+
+    /// The clear fails once, then the registry is fine (pokus P2-W1): T_NIGHT_CLEAR is planned again, the next try
+    /// clears field 70 without a new drag, the OSD shows the first failure only; after NIGHT_CLEAR_TRIES failures in
+    /// a row nothing more is planned (the exit still clears it).
+    #[test]
+    fn failed_clear_is_tried_again_until_it_works() {
+        let reg = night_light::FakeRegistry::demo(true, 50);
+        let mut a = test_app(reg.clone());
+        a.change_strength(70);
+        a.end_strength_drag(false);
+        reg.0.borrow_mut().fail_write = Some(night_light::Key::Settings);
+        let mut ef = Vec::new();
+        a.on_night_clear_timer(&mut ef);
+        assert_eq!(ef.len(), 1);
+        assert_eq!(a.night_clear_tries, 1, "a new try is planned");
+        a.on_night_clear_timer(&mut ef);
+        assert_eq!(ef.len(), 1, "no second OSD for the same failure");
+        assert_eq!(a.night_clear_tries, 2);
+        reg.0.borrow_mut().fail_write = None;
+        a.refresh_night(true);
+        a.on_night_clear_timer(&mut ef);
+        assert!(!reg_settings(&reg).preview, "cleared by the planned try");
+        assert!(!a.night_preview_active);
+        assert_eq!(a.night_clear_tries, 0);
+        assert_eq!(reg_strength(&reg), 70);
+        // failing every time: at most NIGHT_CLEAR_TRIES tries are planned
+        a.night_write_ms = 0;
+        a.change_strength(60);
+        assert!(a.night_preview_active && reg_settings(&reg).preview);
+        a.end_strength_drag(false);
+        reg.0.borrow_mut().fail_write = Some(night_light::Key::Settings);
+        for _ in 0..NIGHT_CLEAR_TRIES + 3 {
+            a.on_night_clear_timer(&mut Vec::new());
+        }
+        assert_eq!(a.night_clear_tries, NIGHT_CLEAR_TRIES);
+        assert!(a.night_preview_active);
+        reg.0.borrow_mut().fail_write = None;
+        a.flush_night();
+        assert!(!reg_settings(&reg).preview);
+    }
+
+    /// Storing the waiting strength before a switch fails: nothing is switched, the value waits for T_NIGHT again.
+    #[test]
+    fn failed_store_before_the_switch_keeps_the_value_and_does_not_switch() {
+        let reg = night_light::FakeRegistry::demo(false, 50);
+        let mut a = test_app(reg.clone());
+        a.night_write_ms = now_ms();
+        a.change_strength(80);
+        reg.0.borrow_mut().fail_write = Some(night_light::Key::Settings);
+        a.toggle_night("test");
+        assert!(!reg_on(&reg), "not switched");
+        assert_eq!(a.night_pending, Some(80), "the value is not dropped");
+        assert_eq!(a.osd_kind, Osd::NightFailed);
+        reg.0.borrow_mut().fail_write = None;
+        a.on_night_timer(&mut Vec::new());
+        assert_eq!(reg_strength(&reg), 80);
+    }
+
+    /// Exit or sign-out in the middle of a drag: the waiting value is written and the flag is not left behind.
+    #[test]
+    fn exit_during_a_drag_writes_the_value_without_the_flag() {
+        let reg = night_light::FakeRegistry::demo(true, 50);
+        let mut a = test_app(reg.clone());
+        a.change_strength(70);
+        a.night_write_ms = now_ms();
+        a.change_strength(90);
+        assert_eq!(a.night_pending, Some(90));
+        a.flush_night();
+        assert_eq!(reg_strength(&reg), 90);
+        assert!(!reg_settings(&reg).preview);
+        assert!(!a.night_preview_active);
+    }
+
+    /// The knob slides 150 ms with an ease out (fast start, soft end) and ends exactly on or off.
+    #[test]
+    fn switch_knob_eases_out() {
+        assert_eq!(switch_progress(0, true), 0.0);
+        assert_eq!(switch_progress(SWITCH_MS, true), 1.0);
+        assert_eq!(switch_progress(SWITCH_MS * 3, true), 1.0);
+        assert_eq!(switch_progress(0, false), 1.0);
+        assert_eq!(switch_progress(SWITCH_MS, false), 0.0);
+        let half = switch_progress(SWITCH_MS / 2, true);
+        assert!(half > 0.8 && half < 0.95, "ease out: past the middle at half time, {half}");
+        // the knob never goes back
+        let mut last = 0.0;
+        for t in 0..=SWITCH_MS {
+            let p = switch_progress(t, true);
+            assert!(p >= last);
+            last = p;
+        }
+        // no window shown (tests, snapshots): nothing slides
+        let mut a = test_app(night_light::FakeRegistry::demo(true, 50));
+        a.toggle_evening();
+        assert!(a.slide.is_none());
+        assert_eq!(a.switch_pos(Slide::Evening, true), 1.0);
+    }
+
+    #[test]
+    fn panel_keyboard_order_and_steps() {
+        use Element::*;
+        assert_eq!(panel_focus_order(true, &[true, false, true], false), vec![Main, Mon(0), Mon(2), Evening, Night, Strength, Gear]);
+        assert_eq!(panel_focus_order(false, &[], true), vec![Evening, Night, Gear], "no slider without a value");
+        let order = panel_focus_order(true, &[true], false);
+        assert_eq!(next_focus(&order, None, false), Some(Main));
+        assert_eq!(next_focus(&order, None, true), Some(Gear));
+        assert_eq!(next_focus(&order, Some(Gear), false), Some(Main), "Tab wraps around");
+        assert_eq!(next_focus(&order, Some(Main), true), Some(Gear));
+        assert_eq!(next_focus(&order, Some(Night), false), Some(Strength));
+        assert_eq!(next_focus::<Element>(&[], None, false), None);
+        // arrows 1, Page Up and Down 10 (up is more), Home and End the ends, kept within 0 to 100
+        assert_eq!(slider_key(VK_RIGHT, 50, 1, 10), Some(51));
+        assert_eq!(slider_key(VK_UP, 50, 1, 10), Some(51));
+        assert_eq!(slider_key(VK_LEFT, 50, 1, 10), Some(49));
+        assert_eq!(slider_key(VK_DOWN, 0, 1, 10), Some(0));
+        assert_eq!(slider_key(VK_PRIOR, 95, 1, 10), Some(100));
+        assert_eq!(slider_key(VK_NEXT, 50, 1, 10), Some(40));
+        assert_eq!(slider_key(VK_HOME, 50, 1, 10), Some(0));
+        assert_eq!(slider_key(VK_END, 50, 1, 10), Some(100));
+        assert_eq!(slider_key(VK_SPACE, 50, 1, 10), None);
+        // every focus ring lies inside the band that is redrawn for its element
+        let n = 3;
+        for e in panel_focus_order(true, &[true, true, true], false) {
+            let (_, y, _, h, _) = panel_ring(n, e);
+            let (b0, b1) = match e {
+                Main => MAIN_BAND,
+                Mon(i) => monitor_band(i),
+                Evening => (evening_y(n) - 6.0, evening_y(n) + 42.0),
+                Night => (night_y(n) - 6.0, night_y(n) + 66.0),
+                Strength => strength_band(n),
+                Gear => (footer_y(n), panel_height(n)),
+            };
+            assert!(y >= b0 && y + h <= b1, "{e:?}: ring {y}..{} outside {b0}..{b1}", y + h);
+        }
+        // the 2 DIP line of a ring never crosses a slider thumb (radius 10): it goes around the thumb or stays clear of it
+        let cy = strength_cy(n);
+        for e in [Night, Strength] {
+            let (_, y, _, h, _) = panel_ring(n, e);
+            assert!(y + 2.0 <= cy - 10.0 && y + h - 2.0 >= cy + 10.0, "{e:?}: ring {y}..{} crosses the thumb", y + h);
+        }
+        for i in 0..n {
+            let (_, y, _, h, _) = panel_ring(n, Mon(i));
+            let c = monitor_y(i) + 26.0;
+            assert!(y + 2.0 <= c - 10.0 && y + h - 2.0 >= c + 10.0);
+        }
+    }
+
+    /// The keys in a panel: Tab reaches the strength, the keys change it (written like the wheel), Space switches.
+    #[test]
+    fn panel_keys_change_the_strength_and_switch() {
+        let reg = night_light::FakeRegistry::demo(true, 50);
+        let mut a = test_app(reg.clone());
+        let mut ef = Vec::new();
+        a.panel_key(VK_TAB, &mut ef);
+        assert_eq!((a.focus, a.focus_ring), (Some(Element::Evening), true), "no monitors: the first stop is the evening");
+        a.panel_key(VK_TAB, &mut ef);
+        a.panel_key(VK_TAB, &mut ef);
+        assert_eq!(a.focus, Some(Element::Strength));
+        a.panel_key(VK_RIGHT, &mut ef);
+        assert_eq!(a.night_strength(), Some(51));
+        a.panel_key(VK_PRIOR, &mut ef);
+        assert_eq!(a.night_strength(), Some(61));
+        a.panel_key(VK_HOME, &mut ef);
+        assert_eq!(a.night_strength(), Some(0));
+        a.on_night_timer(&mut ef);
+        a.on_night_clear_timer(&mut ef);
+        assert_eq!(reg_strength(&reg), 0);
+        assert!(!reg_settings(&reg).preview);
+        // back to the Night light switch: Space switches it off
+        a.focus = Some(Element::Night);
+        a.panel_key(VK_SPACE, &mut ef);
+        assert!(!reg_on(&reg));
+        // Space on the evening switches the evening dimming
+        a.focus = Some(Element::Evening);
+        let before = a.settings.evening.enabled;
+        a.panel_key(VK_RETURN, &mut ef);
+        assert_ne!(a.settings.evening.enabled, before);
+        // a click hides the ring, the focus moves there
+        a.set_focus(Some(Element::Gear), false);
+        assert!(!a.focus_ring);
+    }
+
+    /// The settings: Tab and the arrows go through the rows, a slider row takes the arrows, the window scrolls to the row.
+    #[test]
+    fn settings_keys_move_and_change() {
+        let reg = night_light::FakeRegistry::demo(true, 50);
+        let mut a = test_app(reg.clone());
+        let mut ef = Vec::new();
+        a.settings_nav_key(VK_TAB, &mut ef);
+        assert_eq!((a.settings_focus, a.settings_ring), (Some(0), true));
+        a.settings_nav_key(VK_DOWN, &mut ef);
+        assert_eq!(a.settings_focus, Some(1));
+        a.settings_nav_key(VK_UP, &mut ef);
+        a.settings_nav_key(VK_UP, &mut ef);
+        assert_eq!(a.settings_focus, Some(0), "Up stops at the first row");
+        let from = TABS.iter().position(|t| t.0 == Tab::From).unwrap();
+        a.focus_settings_row(Some(from));
+        let t = a.settings.evening.target;
+        a.settings_nav_key(VK_RIGHT, &mut ef);
+        assert_eq!(a.settings.evening.target, (t + 5).min(MAX));
+        a.settings_nav_key(VK_HOME, &mut ef);
+        assert_eq!(a.settings.evening.target, MIN);
+        let strength = TABS.iter().position(|t| t.0 == Tab::NightStrength).unwrap();
+        a.focus_settings_row(Some(strength));
+        a.settings_nav_key(VK_LEFT, &mut ef);
+        assert_eq!(a.night_strength(), Some(49));
+        a.on_night_timer(&mut ef);
+        a.on_night_clear_timer(&mut ef);
+        assert_eq!(reg_strength(&reg), 49);
+        // Space on the Startup row switches it (test mode: no shortcut is written)
+        let startup = TABS.iter().position(|t| t.0 == Tab::Startup).unwrap();
+        a.focus_settings_row(Some(startup));
+        a.settings_nav_key(VK_SPACE, &mut ef);
+        assert!(a.settings.start_with_windows);
+        // scrolling keeps the focused row whole: 600 high, last row
+        let last = TABS[TABS.len() - 1].1;
+        let oy = settings_scroll_to(0.0, last, 600.0);
+        assert!(oy <= last - 8.0 && last + 52.0 <= oy + 600.0, "{oy}");
+        assert_eq!(settings_scroll_to(oy, TABS[0].1, 600.0), TABS[0].1 - 8.0);
+        assert_eq!(settings_scroll_to(100.0, 300.0, 600.0), 100.0, "a visible row does not scroll");
     }
 }

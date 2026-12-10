@@ -1,8 +1,8 @@
 [package]
 name = "dimlark"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "A tiny native Windows tray app for the brightness of all your monitors over DDC/CI, with a night light."
+description = "Brightness for all your monitors from the tray, plus a switch and a strength slider for the Windows Night light."
 authors = ["ARLing s. r. o."]
 license = "MIT"
 publish = false

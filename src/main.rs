@@ -5,24 +5,27 @@
 use dimlark::{config, demo, draw, ffi, i18n, monitors, night_light, window};
 use std::path::PathBuf;
 
-const HELP: &str = "dimlark: brightness of all your monitors over DDC/CI, with a night light.
+const HELP: &str = "dimlark: brightness of all your monitors over DDC/CI, and the Windows Night light on, off and its strength.
 
 usage: dimlark [--config <file.json>]      tray icon (single instance; a second start opens the panel)
        dimlark --list-monitors              prints the brightness of all monitors (reads DDC/CI, writes nothing)
        dimlark --probe-write                main monitor 2 % brightness and right back (DDC/CI write probe)
        dimlark --list-layout                prints the monitor rectangles Windows reports (no DDC/CI)
-       dimlark --list-colors                colour ramp of every monitor, whether it is linear (read only)
+       dimlark --night-light-status         prints the Windows Night light state and strength (reads the registry only)
+       dimlark --night-light on|off|toggle|0-100
+                                            Windows Night light on, off, the other way, or its strength in %, then exit
        dimlark --reset-colors               colours of all monitors back to normal (linear ramp) and exit
-       dimlark --probe-temperature 5000     night light 5000 K for 1 s on all monitors, then back
-       dimlark --probe-magnifier 5000       the same with the Windows Magnifier colour filter
        dimlark --demo [--tray] [--lang en|sk] [--light|--dark] [--night]
-                                            made-up monitors, panel always open; no DDC/CI, no colour changes,
+                                            made-up monitors and Night light, panel always open; no DDC/CI, no Night light
+                                            registry values,
                                             no hotkeys, no settings files (screenshots, memory and CPU measurement)
-       dimlark --snapshot <file.bmp> [--scene panel|settings|osd] [--light|--dark] [--scale 2] [--night]
+       dimlark --snapshot <file.bmp> [--scene panel|settings|osd|osd-evening|osd-night] [--light|--dark] [--scale 2] [--night]
                                             picture of a demo window, then exit
+         [--focus 0-13]                     panel or settings: that place of the Tab order has the keyboard focus
          demo and snapshot also take [--lang en|sk] [--demo-frame 0-15] [--demo-time HH:MM] [--demo-monitors 2|3|4]
          [--real-layout]                    the monitor layout of this PC (read only) with made-up brightness
-         --demo-frame 7.5                   a fraction blends frames 7 and 8 (brightness and temperature move smoothly)
+         --demo-frame 7.5                   a fraction blends frames 7 and 8 (brightness and strength move smoothly)
+         [--demo-night-error]               the Night light row as when Windows Night light cannot be controlled
        dimlark --check-config <file.json> [--check-monitors <monitors.json>]
                                             prints the loaded settings, bad items and the morning levels per monitor
        dimlark --write-icon <file.ico>      writes the app icon
@@ -31,14 +34,14 @@ usage: dimlark [--config <file.json>]      tray icon (single instance; a second 
 
 /// Switches with a value and without one; anything else is refused (an unknown switch must not start the tray app).
 const WITH_VALUE: [&str; 14] = [
+    "--night-light",
+    "--focus",
     "--shortcut",
     "--lang",
     "--demo-frame",
     "--demo-time",
     "--demo-monitors",
     "--config",
-    "--probe-temperature",
-    "--probe-magnifier",
     "--snapshot",
     "--scene",
     "--scale",
@@ -46,14 +49,15 @@ const WITH_VALUE: [&str; 14] = [
     "--check-monitors",
     "--write-icon",
 ];
-const WITHOUT_VALUE: [&str; 14] = [
+const WITHOUT_VALUE: [&str; 15] = [
     "--list-monitors",
     "--list-layout",
     "--real-layout",
     "--probe-write",
-    "--list-colors",
+    "--night-light-status",
     "--reset-colors",
     "--demo",
+    "--demo-night-error",
     "--tray",
     "--light",
     "--dark",
@@ -86,10 +90,10 @@ fn bad_switch(args: &[String]) -> Option<String> {
     None
 }
 
-/// Switches that read or write real monitors (DDC/CI or the colour ramp).
-const LIVE: [&str; 6] = ["--list-monitors", "--list-colors", "--reset-colors", "--probe-write", "--probe-temperature", "--probe-magnifier"];
+/// Switches that read or write real monitors (DDC/CI or the colour ramp) or the real Night light registry.
+const LIVE: [&str; 5] = ["--list-monitors", "--reset-colors", "--probe-write", "--night-light-status", "--night-light"];
 
-/// `--demo` and `--snapshot` promise no DDC/CI and no colour changes, so they refuse every live switch.
+/// `--demo` and `--snapshot` promise no DDC/CI, no registry and no colour changes, so they refuse every live switch.
 fn live_with_demo(args: &[String]) -> Option<String> {
     let demo = args.iter().any(|a| a == "--demo" || a == "--snapshot");
     let live = LIVE.iter().find(|s| args.iter().any(|a| a == **s))?;
@@ -110,6 +114,7 @@ fn demo_options(args: &[String]) -> Result<demo::Demo, String> {
         d.monitors = v.parse::<usize>().ok().filter(|n| (2..=4).contains(n)).ok_or(format!("--demo-monitors {v}: use 2, 3 or 4"))?;
     }
     d.real_layout = args.iter().any(|a| a == "--real-layout");
+    d.night_error = args.iter().any(|a| a == "--demo-night-error");
     Ok(d)
 }
 
@@ -184,11 +189,42 @@ fn main() {
         }
         return;
     }
-    if has("--list-colors") {
-        // night light: current colour ramp of every monitor (read only, changes nothing)
+    if has("--night-light-status") {
+        // Windows Night light: the two registry values decoded (read only, writes nothing)
         ffi::parent_console();
-        for r in night_light::print_colors() {
-            println!("{r}");
+        let (lines, ok) = night_light::status_lines(&night_light::WinRegistry);
+        for l in lines {
+            println!("{l}");
+        }
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if let Some(v) = arg_value(&args, "--night-light") {
+        // Windows Night light on, off, toggled or its strength, through the same code as the panel, then exit
+        ffi::parent_console();
+        let mut n = night_light::NightLight::new(Box::new(night_light::WinRegistry));
+        let r = match v.as_str() {
+            "on" => n.set_on(true),
+            "off" => n.set_on(false),
+            "toggle" => n.toggle(),
+            s => match s.parse::<u8>() {
+                Ok(p) if p <= 100 => n.set_strength(p),
+                _ => {
+                    println!("--night-light takes on, off, toggle or a strength from 0 to 100");
+                    std::process::exit(2);
+                }
+            },
+        };
+        match r {
+            Ok(_) => {
+                let (lines, _) = night_light::status_lines(&night_light::WinRegistry);
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+            Err(e) => {
+                println!("error: {}", e.text());
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -196,24 +232,6 @@ fn main() {
         // colours of all monitors back to normal (linear ramp) and exit
         ffi::parent_console();
         for r in night_light::restore_everywhere() {
-            println!("{r}");
-        }
-        return;
-    }
-    if let Some(k) = arg_value(&args, "--probe-temperature") {
-        // short live probe: temperature on all monitors, 1 s, back to normal, whether Windows accepted the ramp
-        ffi::parent_console();
-        let Ok(k) = k.parse::<i32>() else { fail("--probe-temperature needs a number in K (2700 to 6500)") };
-        for r in night_light::probe_temperature(k) {
-            println!("{r}");
-        }
-        return;
-    }
-    if let Some(k) = arg_value(&args, "--probe-magnifier") {
-        // short live probe of the fallback: Windows Magnifier filter for 1 s and back
-        ffi::parent_console();
-        let Ok(k) = k.parse::<i32>() else { fail("--probe-magnifier needs a number in K (2700 to 6500)") };
-        for r in night_light::probe_magnifier(k) {
             println!("{r}");
         }
         return;
@@ -250,7 +268,10 @@ fn main() {
             Ok(d) => demo::start(d),
             Err(e) => fail(&format!("dimlark: {e}")),
         }
-    } else if let Some(s) = ["--tray", "--lang", "--demo-frame", "--demo-time", "--demo-monitors", "--scene", "--real-layout"].iter().find(|s| has(s)) {
+    } else if let Some(s) = ["--tray", "--lang", "--demo-frame", "--demo-time", "--demo-monitors", "--scene", "--real-layout", "--demo-night-error", "--focus"]
+        .iter()
+        .find(|s| has(s))
+    {
         fail(&format!("dimlark: {s} only works with --demo or --snapshot"));
     }
     let mode = if let Some(c) = snapshot_path {
@@ -259,7 +280,9 @@ fn main() {
             None | Some("panel") => window::Scene::Panel,
             Some("settings") => window::Scene::Settings,
             Some("osd") => window::Scene::Osd,
-            Some(s) => fail(&format!("dimlark: --scene {s}: use panel, settings or osd")),
+            Some("osd-evening") => window::Scene::OsdEvening,
+            Some("osd-night") => window::Scene::OsdNight,
+            Some(s) => fail(&format!("dimlark: --scene {s}: use panel, settings, osd, osd-evening or osd-night")),
         };
         // the last frame of the animation is the settings window
         let scene = if demo::get().frame.is_some_and(|k| demo::frame(k).settings) { window::Scene::Settings } else { scene };
@@ -276,6 +299,11 @@ fn main() {
         window::Mode::Normal
     };
     let snapshot = matches!(mode, window::Mode::Snapshot { .. });
+    let focus = match arg_value(&args, "--focus") {
+        None => None,
+        Some(_) if !snapshot => fail("dimlark: --focus only works with --snapshot"),
+        Some(n) => Some(n.parse::<usize>().unwrap_or_else(|_| fail(&format!("dimlark: --focus {n}: use a number from 0")))),
+    };
     let v = window::Options {
         mode,
         dark,
@@ -284,6 +312,7 @@ fn main() {
         config: arg_value(&args, "--config").map(PathBuf::from),
         lang,
         tray: has("--tray"),
+        focus,
     };
     std::process::exit(window::run(v));
 }
@@ -314,7 +343,7 @@ mod tests {
         assert!(bad_switch(&a(&["--config", "--list-monitors"])).is_some(), "a switch is not a value");
     }
 
-    /// `--demo` and `--snapshot` never reach DDC/CI or the colour ramp, whatever else is on the command line.
+    /// `--demo` and `--snapshot` never reach DDC/CI, the colour ramp or the Night light registry, whatever else is on the command line.
     #[test]
     fn demo_refuses_live_switches() {
         for live in LIVE {
@@ -349,6 +378,12 @@ mod tests {
         assert!(demo_options(&a(&["--demo-time", "25:00"])).is_err());
         assert!(demo_options(&a(&["--demo-monitors", "5"])).is_err());
         assert!(demo_options(&a(&["--demo", "--real-layout"])).unwrap().real_layout);
+        assert!(demo_options(&a(&["--snapshot", "a.bmp", "--demo-night-error"])).unwrap().night_error);
+        assert!(!demo_options(&a(&["--demo"])).unwrap().night_error);
+        // the old colour ramp probes are gone
+        for old in ["--list-colors", "--probe-temperature", "--probe-magnifier"] {
+            assert!(bad_switch(&a(&[old, "5000"])).is_some(), "{old}");
+        }
     }
 
     #[test]

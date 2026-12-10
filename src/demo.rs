@@ -24,11 +24,13 @@ pub struct Demo {
     pub time_min: i32,
     /// `--real-layout`: the rectangles of this PC (read only, `monitors::read_layouts`) with made-up names and brightness.
     pub real_layout: bool,
+    /// `--demo-night-error`: the made-up registry has no Night light values (the row shows the error state).
+    pub night_error: bool,
 }
 
 impl Default for Demo {
     fn default() -> Demo {
-        Demo { monitors: 3, frame: None, time_min: DEFAULT_TIME_MIN, real_layout: false }
+        Demo { monitors: 3, frame: None, time_min: DEFAULT_TIME_MIN, real_layout: false, night_error: false }
     }
 }
 
@@ -70,17 +72,19 @@ pub struct Frame {
     /// Added to the brightness of every monitor with DDC/CI (the differences between them stay).
     pub shift: i32,
     pub evening: bool,
-    /// Night light on with this temperature.
-    pub night_k: Option<i32>,
+    /// Windows Night light on with this strength (0 to 100 %).
+    pub night: Option<i32>,
     pub settings: bool,
 }
 
 /// Brightness shift of the key frames 0 to 9: rest, the main slider down to 40/25 and to the edge 15/0 (frame 8),
 /// back at rest in frame 9, so frames between 8 and 9 slide back up instead of jumping.
 const SHIFT: [i32; 10] = [0, 0, 0, 0, -8, -15, -23, -30, -55, 0];
-/// Night light of the key frames 12 to 14. It turns on at 4000 K, the default the panel shows while it is off
-/// (`NightSettings::default`), so switching it on does not jump, and then gets warmer.
-const NIGHT_K: [i32; 3] = [4000, 3400, 2800];
+/// Night light strength of the key frames 12 to 14. It turns on at 50 %, the strength the demo panel shows while it is off
+/// (`NIGHT_DEMO_STRENGTH`), so switching it on does not jump, and then gets warmer.
+const NIGHT: [i32; 3] = [NIGHT_DEMO_STRENGTH as i32, 65, 80];
+/// Strength of the made-up Windows Night light of the demo.
+pub const NIGHT_DEMO_STRENGTH: u8 = 50;
 
 /// Linear blend of key values at position `x` (0 = the first key, past the end = the last one).
 fn blend(keys: &[i32], x: f32) -> f32 {
@@ -97,14 +101,14 @@ fn blend(keys: &[i32], x: f32) -> f32 {
 }
 
 /// Frames 0 to 3 rest, 4 to 7 the main slider goes down to 40/25, 8 to the edge 15/0, 9 back at rest and evening
-/// dimming on (stays on up to 14), 12 to 14 night light 4000, 3400, 2800 K, 15 the settings. A fraction blends the
-/// brightness and the temperature of the key frames around it; switches change at the key frame.
+/// dimming on (stays on up to 14), 12 to 14 night light 50, 65, 80 %, 15 the settings. A fraction blends the
+/// brightness and the strength of the key frames around it; switches change at the key frame.
 pub fn frame(k: f32) -> Frame {
     let k = if k.is_finite() { k.clamp(0.0, LAST_FRAME as f32) } else { 0.0 };
     let settings = k >= LAST_FRAME as f32;
     let shift = blend(&SHIFT, k).round() as i32;
-    let night_k = (k >= 12.0 && !settings).then(|| (blend(&NIGHT_K, k - 12.0) / 100.0).round() as i32 * 100);
-    Frame { shift, evening: k >= 9.0 && !settings, night_k, settings }
+    let night = (k >= 12.0 && !settings).then(|| blend(&NIGHT, k - 12.0).round() as i32);
+    Frame { shift, evening: k >= 9.0 && !settings, night, settings }
 }
 
 struct Made {
@@ -203,11 +207,11 @@ mod tests {
         assert_eq!(at(8.0), vec![0, 15, 0]);
         assert_eq!(at(9.0), vec![55, 70, 0]);
         assert!(frame(10.0).evening && frame(14.0).evening && !frame(8.0).evening && !frame(15.0).evening);
-        assert_eq!((frame(12.0).night_k, frame(14.0).night_k), (Some(4000), Some(2800)));
+        assert_eq!((frame(12.0).night, frame(14.0).night), (Some(50), Some(80)));
         assert!(frame(15.0).settings && !frame(14.0).settings);
     }
 
-    /// `--demo-frame 7.5` blends the key frames: brightness and temperature move in small steps, never jump,
+    /// `--demo-frame 7.5` blends the key frames: brightness and strength move in small steps, never jump,
     /// and the night light turns on at the temperature the panel showed while it was off.
     #[test]
     fn fractions_blend_key_frames() {
@@ -215,15 +219,15 @@ mod tests {
         assert_eq!(at(7.5), vec![12, 27, 0]);
         assert_eq!(at(8.5), vec![27, 42, 0]);
         assert_eq!(frame(4.5).shift, -12);
-        assert_eq!(frame(12.5).night_k, Some(3700));
-        assert_eq!((frame(11.9).night_k, frame(12.0).night_k), (None, Some(crate::logic::NightSettings::default().k)));
-        // steps of 0.05 frame: at most 3 % brightness and 100 K per step, from rest to the end
+        assert_eq!(frame(12.5).night, Some(58));
+        assert_eq!((frame(11.9).night, frame(12.0).night), (None, Some(NIGHT_DEMO_STRENGTH as i32)));
+        // steps of 0.05 frame: at most 3 % brightness and 2 % strength per step, from rest to the end
         let mut x = 0.0f32;
         while x < 14.95 {
             let (a, b) = (frame(x), frame(x + 0.05));
             assert!((a.shift - b.shift).abs() <= 3, "brightness jumps at {x}: {} -> {}", a.shift, b.shift);
-            if let (Some(p), Some(q)) = (a.night_k, b.night_k) {
-                assert!((p - q).abs() <= 100, "temperature jumps at {x}: {p} -> {q}");
+            if let (Some(p), Some(q)) = (a.night, b.night) {
+                assert!((p - q).abs() <= 2, "strength jumps at {x}: {p} -> {q}");
             }
             x += 0.05;
         }
